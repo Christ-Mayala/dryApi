@@ -29,7 +29,7 @@ module.exports = async ({ appName, getModel, logSeed }) => {
             status: 'active',
         });
         logSeed({ appName, feature: 'admin', modelName: 'User', schemaPath: 'auth/model/trividaUser.schema.js', ids: [sa._id] });
-        console.log(`  ✅ Superadmin créé : ${superadminEmail} / ${superadminPassword}`);
+        console.log(`  ✅ Superadmin créé : ${superadminEmail} (mot de passe non affiché pour des raisons de sécurité)`);
     } else {
         // Mettre à jour le role si nécessaire
         if (existingSuperadmin.role !== 'superadmin') {
@@ -57,7 +57,7 @@ module.exports = async ({ appName, getModel, logSeed }) => {
             status: 'active',
         });
         logSeed({ appName, feature: 'admin', modelName: 'User', schemaPath: 'auth/model/trividaUser.schema.js', ids: [adm._id] });
-        console.log(`  ✅ Admin créé : ${adminEmail} / ${adminPassword}`);
+        console.log(`  ✅ Admin créé : ${adminEmail} (mot de passe non affiché pour des raisons de sécurité)`);
     } else {
         console.log(`  ⏭️  Admin déjà présent : ${adminEmail}`);
     }

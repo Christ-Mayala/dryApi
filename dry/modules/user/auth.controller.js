@@ -5,6 +5,7 @@ const sendResponse = require('../../utils/http/response');
 const emailService = require('../../services/auth/email.service');
 const config = require('../../../config/database');
 const { httpError } = require('../../utils/http/httpError');
+const sanitizeUser = require('../../utils/auth/sanitizeUser');
 
 // --- LOGIN ---
 exports.login = asyncHandler(async (req, res) => {
@@ -51,12 +52,9 @@ exports.login = asyncHandler(async (req, res) => {
     }
     await user.save();
     
-    // Nettoyage user pour réponse
-    const userData = user.toObject();
-    delete userData.password;
-    delete userData.lockUntil;
-    delete userData.loginAttempts;
-    delete userData.refreshTokens;
+    // Nettoyage user pour réponse (liste des champs interdits centralisée dans
+    // sanitizeUser : `toObject()` ne passe pas par le transform de `toJSON`).
+    const userData = sanitizeUser(user);
 
     sendResponse(res, { token, refreshToken, user: userData }, 'Connexion réussie');  
 });
@@ -120,8 +118,7 @@ exports.register = asyncHandler(async (req, res) => {
             })
         ).catch(() => {});
     }
-    const userData = user.toObject();
-    delete userData.refreshTokens;
+    const userData = sanitizeUser(user);
     sendResponse(res, { ...userData, token, refreshToken, user: userData }, 'Inscription réussie');
 });
 
@@ -182,7 +179,21 @@ exports.updateMe = asyncHandler(async (req, res) => {
     if (body.nom !== undefined) updates.nom = String(body.nom || '').trim();
     if (body.telephone !== undefined) updates.telephone = String(body.telephone || '').trim();
     if (body.email !== undefined) updates.email = String(body.email || '').trim();
-    if (body.password !== undefined) updates.password = body.password;
+    // Le mot de passe ne se change PAS par une simple mise à jour de profil :
+    // cela permettrait à un jeton d'accès volé de changer le mot de passe sans
+    // connaître l'ancien. Les flux dédiés (`/password`, reset par code) exigent
+    // le mot de passe actuel ou un code envoyé par email.
+
+    // Unicité de l'email : sans ce contrôle, deux comptes pouvaient partager
+    // le même email et `login` (findOne) choisissait arbitrairement lequel
+    // authentifier. On refuse donc un email déjà pris par un autre compte.
+    if (updates.email && updates.email !== String(req.user.email || '').trim()) {
+        const existing = await User.findOne({
+            email: updates.email,
+            _id: { $ne: req.user._id },
+        }).select('_id').lean();
+        if (existing) throw httpError('Cet email est déjà utilisé', 409);
+    }
 
     if (req.file) {
         const url = req.file?.path || req.file?.secure_url || req.file?.url || '';
@@ -194,10 +205,7 @@ exports.updateMe = asyncHandler(async (req, res) => {
     const updated = await User.findByIdAndUpdate(req.user._id, { $set: updates }, { new: true, runValidators: true });
     if (!updated) throw httpError('Utilisateur introuvable', 404);
 
-    const userData = updated.toObject();
-    delete userData.password;
-    delete userData.lockUntil;
-    delete userData.loginAttempts;
+    const userData = sanitizeUser(updated);
 
     sendResponse(res, userData, 'Profil mis à jour');
 });

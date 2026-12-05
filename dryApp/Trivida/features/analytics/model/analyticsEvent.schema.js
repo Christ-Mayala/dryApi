@@ -3,7 +3,7 @@ const mongoose = require('mongoose');
 const AnalyticsEventSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
   event: { type: String, required: true, index: true },
-  date: { type: Date, default: Date.now, index: true },
+  date: { type: Date, default: Date.now }, // index défini plus bas ({ date: -1 })
   timestamp: { type: Number },
   
   // Propriétés flexibles pour chaque type d'événement

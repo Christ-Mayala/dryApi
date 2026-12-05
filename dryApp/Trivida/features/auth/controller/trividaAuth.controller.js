@@ -5,6 +5,7 @@ const sendResponse = require('../../../../../dry/utils/http/response');
 const emailService = require('../../../../../dry/services/auth/email.service');
 const config = require('../../../../../config/database');
 const { httpError } = require('../../../../../dry/utils/http/httpError');
+const sanitizeUser = require('../../../../../dry/utils/auth/sanitizeUser');
 const { SCHEMA_MAP } = require('../../sync/controller/sync.controller');
 
 // --- LOGIN (réutilise le kernel) ---
@@ -14,7 +15,15 @@ exports.login = require('../../../../../dry/modules/user/auth.controller').login
 exports.register = asyncHandler(async (req, res) => {
     const User = req.getModel('User');
 
-    const payload = { ...req.body };
+    // Liste blanche stricte : empêche l'injection de champs sensibles (role, premiumPlan,
+    // isPremium, refreshTokens, etc.) via le body de la requête.
+    const ALLOWED = ['name', 'nom', 'email', 'password', 'telephone', 'preferences'];
+    const payload = {};
+    for (const key of ALLOWED) {
+        if (req.body && Object.prototype.hasOwnProperty.call(req.body, key)) {
+            payload[key] = req.body[key];
+        }
+    }
 
     if (!payload.name && payload.nom) {
         payload.name = payload.nom;
@@ -53,8 +62,10 @@ exports.register = asyncHandler(async (req, res) => {
         ).catch(() => {});
     }
     
-    const userData = user.toObject();
-    delete userData.refreshTokens;
+    // `User.create()` garde le hash bcrypt en mémoire et `toObject()` ne passe
+    // pas par le transform de `toJSON` : sans ce nettoyage partagé, la réponse
+    // d'inscription exposait le hash du mot de passe.
+    const userData = sanitizeUser(user);
     sendResponse(res, { ...userData, token, refreshToken, user: userData }, 'Inscription réussie');
 });
 
@@ -94,6 +105,17 @@ exports.deleteMe = asyncHandler(async (req, res) => {
         } catch (error) {
             console.error(`[DeleteAccount] Erreur suppression ${entity}:`, error.message);
         }
+    }
+
+    // Les événements analytics ne sont pas dans SCHEMA_MAP (ils ne sont pas
+    // synchronisés). Sans ce nettoyage, les identifiants pseudonymisés du
+    // compte supprimé restaient stockés : contraire au droit à l'effacement.
+    try {
+        const AnalyticsEventSchema = require('../../analytics/model/analyticsEvent.schema');
+        const AnalyticsEvent = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
+        await AnalyticsEvent.deleteMany({ userId });
+    } catch (error) {
+        console.error('[DeleteAccount] Erreur suppression analytics:', error.message);
     }
 
     await User.findByIdAndDelete(userId);

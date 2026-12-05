@@ -214,7 +214,10 @@ exports.push = asyncHandler(async (req, res) => {
                 continue;
             }
 
-            const dataWithUser = { ...payload, userId, localId, deviceId };
+            // Liste noire des champs serveur : un payload client ne doit jamais
+            // pouvoir écraser _id, userId, les timestamps ou la version du document.
+            const { _id, userId: _ignoredUserId, createdAt, updatedAt, __v, ...safePayload } = payload || {};
+            const dataWithUser = { ...safePayload, userId, localId, deviceId };
             const variants = idVariants(localId);
 
             // ── INSERT ──────────────────────────────────────────────────────

@@ -14,6 +14,16 @@ const sendResponse = require('../../../../../dry/utils/http/response');
 const { httpError } = require('../../../../../dry/utils/http/httpError');
 
 const AnalyticsEventSchema = require('../model/analyticsEvent.schema');
+const { sanitizeEventBatch } = require('../utils/analyticsPrivacy');
+
+// Un utilisateur normal ne voit que ses propres événements. Les agrégats
+// inter-utilisateurs (funnel, rétention, métriques métier) sont réservés aux
+// administrateurs : ils exposent l'activité de tous les comptes.
+const MAX_EVENTS_PER_BATCH = 200;
+const isAdmin = (req) => ['admin', 'superadmin'].includes(req.user?.role);
+function requireAdmin(req) {
+  if (!isAdmin(req)) throw httpError('Accès réservé aux administrateurs', 403);
+}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // ENDPOINTS
@@ -32,16 +42,25 @@ exports.trackEvents = asyncHandler(async (req, res) => {
   if (!events || !Array.isArray(events)) {
     throw httpError('Le champ events est requis et doit être un tableau', 400);
   }
-  
-  // Transformer les événements pour MongoDB
-  const docs = events.map(e => ({
+
+  if (events.length > MAX_EVENTS_PER_BATCH) {
+    throw httpError(`Un lot ne peut pas dépasser ${MAX_EVENTS_PER_BATCH} événements`, 413);
+  }
+
+  // Revalidation serveur : le client peut être modifié, ses filtres ne font
+  // donc pas foi. Les noms inconnus sont rejetés et les propriétés filtrées.
+  const { accepted, rejected } = sanitizeEventBatch(events);
+  const platformHeader = req.headers['x-platform'];
+  const appVersionHeader = req.headers['x-app-version'];
+
+  const docs = accepted.map((e) => ({
     userId,
     event: e.event,
-    date: e.date ? new Date(e.date) : new Date(e.timestamp || Date.now()),
+    date: e.date,
     timestamp: e.timestamp,
-    props: e.props || {},
-    platform: e.platform || req.headers['x-platform'],
-    appVersion: req.headers['x-app-version'],
+    props: e.props,
+    platform: ['ios', 'android', 'web'].includes(platformHeader) ? platformHeader : undefined,
+    appVersion: typeof appVersionHeader === 'string' ? appVersionHeader.slice(0, 40) : undefined,
   }));
   
   // InsertMany avec ordered:false pour ignorer les doublons
@@ -54,7 +73,11 @@ exports.trackEvents = asyncHandler(async (req, res) => {
     if (e.insertedDocs) inserted = e.insertedDocs.length;
   }
   
-  sendResponse(res, { inserted, total: events.length }, `${inserted} événement(s) enregistré(s)`);
+  sendResponse(
+    res,
+    { inserted, total: events.length, rejected },
+    `${inserted} événement(s) enregistré(s)`
+  );
 });
 
 /**
@@ -63,6 +86,7 @@ exports.trackEvents = asyncHandler(async (req, res) => {
  * Retourne le nombre d'utilisateurs à chaque étape du funnel
  */
 exports.getFunnel = asyncHandler(async (req, res) => {
+  requireAdmin(req);
   const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
   
   // Étapes du funnel dans l'ordre
@@ -102,6 +126,7 @@ exports.getFunnel = asyncHandler(async (req, res) => {
  * Query params: days (défaut 30)
  */
 exports.getRetention = asyncHandler(async (req, res) => {
+  requireAdmin(req);
   const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
   const User = req.getModel('User');
   
@@ -146,10 +171,12 @@ exports.getRetention = asyncHandler(async (req, res) => {
  */
 exports.getEvents = asyncHandler(async (req, res) => {
   const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
-  
+
+  // Un utilisateur ne peut lire que ses propres événements, quel que soit le
+  // `userId` demandé dans la query. Un admin peut filtrer librement.
   const filter = {};
-  if (req.query.event) filter.event = req.query.event;
-  if (req.query.userId) filter.userId = req.query.userId;
+  if (req.query.event) filter.event = String(req.query.event);
+  filter.userId = isAdmin(req) && req.query.userId ? req.query.userId : req.user._id;
   if (req.query.days) {
     const since = new Date(Date.now() - parseInt(req.query.days) * 24 * 60 * 60 * 1000);
     filter.date = { $gte: since };
@@ -170,6 +197,7 @@ exports.getEvents = asyncHandler(async (req, res) => {
  * Métriques métier agrégées
  */
 exports.getBusinessMetrics = asyncHandler(async (req, res) => {
+  requireAdmin(req);
   const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
   
   const now = new Date();

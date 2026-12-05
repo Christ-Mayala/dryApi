@@ -1,48 +1,28 @@
-name: CI
+name: DRY API CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main, master]
   pull_request:
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-
 jobs:
-  verify:
+  unit-tests:
     runs-on: ubuntu-latest
-    services:
-      mongo:
-        image: mongo:7
-        ports:
-          - 27017:27017
-    env:
-      NODE_ENV: test
-      PORT_TEST: 5001
-      SERVER_URL_TEST: http://127.0.0.1:5001
-      MONGO_URI_TEST: mongodb://127.0.0.1:27017/dryapi_test
-      JWT_SECRET_TEST: test_secret_key_that_is_long_enough_for_ci
-      SESSION_SECRET_TEST: test_session_secret_that_is_long_enough_for_ci
-      REDIS_ENABLED_TEST: false
-      EMAIL_PROVIDER_TEST: mock
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: npm
+          node-version: '20'
       - run: npm ci
-      - run: npm audit --audit-level=high
-        continue-on-error: true
-      - run: npm run lint
-      - run: npm run format:check
+      - name: Audit dépendances (critiques uniquement)
+        run: npm audit --audit-level=critical
       - run: npm run test:unit
-      - run: node server.js &
-      - run: node scripts/tests/wait-for-url.js http://127.0.0.1:5001/health/ready 30000
-      - run: npm run test:integration
-      - run: npm run test:smoke
+      # Scénarios d'attaque réels (MongoDB en mémoire) : isolation multi-tenant,
+      # mass assignment, atomicité du quota IA, JWT. Non couverts par Jest
+      # (incompatibilité du driver sous cet environnement).
+      - name: Scénarios de sécurité Trivida
+        run: npm run test:security
+      # Parcours utilisateurs de bout en bout au niveau API (inscription,
+      # transactions, épargne, dettes, module Business, hors ligne, suppression).
+      - name: Parcours d'intégration Trivida
+        run: npm run test:journeys

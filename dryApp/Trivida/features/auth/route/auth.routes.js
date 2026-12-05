@@ -54,14 +54,6 @@ router.post('/logout', protect, withAudit('TRIVIDA_LOGOUT'), logout);
 // Suppression définitive du compte et des données associées
 router.delete('/account', protect, withAudit('TRIVIDA_DELETE_ACCOUNT'), deleteMe);
 
-// Clé API FreeLLM globale (protégée par JWT)
-router.get('/api-key', protect, async (req, res) => {
-  const sendResponse = require('../../../../../dry/utils/http/response');
-  const key = process.env.FREELLM_API_KEY;
-  if (!key) {
-    return sendResponse(res, null, 'Clé API FreeLLM non configurée', false, undefined, 404);
-  }
-  sendResponse(res, { key }, 'Clé API récupérée');
-});
+// REMOVED: exposition de FREELLM_API_KEY (fuite de secret). IA globale via /ai/chat.
 
 module.exports = router;

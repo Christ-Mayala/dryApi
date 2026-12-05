@@ -8,7 +8,11 @@ const signAccessToken = (id) => {
 
 const signRefreshToken = (id) => {
   const secret = config.JWT_REFRESH_SECRET || config.JWT_SECRET;
-  return jwt.sign({ id, type: 'refresh' }, secret, { expiresIn: '30d' });
+  // `jti` rend chaque refresh token unique. Sans lui, deux signatures dans la
+  // même seconde produisaient exactement le même JWT : la rotation ne pouvait
+  // alors pas révoquer l'ancien token (rejeu possible) puisque son hash restait
+  // identique à celui du nouveau.
+  return jwt.sign({ id, type: 'refresh', jti: crypto.randomUUID() }, secret, { expiresIn: '30d' });
 };
 
 const hashToken = (token) => {

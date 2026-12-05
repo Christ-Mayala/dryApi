@@ -75,15 +75,7 @@ router.post('/password-reset/reset', authLimiter, resetPassword);
 router.get('/ai-quota', protect, withAudit('TRIVIDA_AI_QUOTA'), getAiQuota);
 router.post('/ai-request', protect, withAudit('TRIVIDA_AI_REQUEST'), consumeAiRequest);
 
-// Clé API FreeLLM globale (protégée par JWT)
-router.get('/api-key', protect, async (req, res) => {
-  const sendResponse = require('../../utils/http/response');
-  const key = process.env.FREELLM_API_KEY;
-  if (!key) {
-    return sendResponse(res, null, 'Clé API FreeLLM non configurée', false, undefined, 404);
-  }
-  sendResponse(res, { key }, 'Clé API récupérée');
-});
+// REMOVED: exposition de FREELLM_API_KEY (fuite de secret). IA globale via proxy /api/v1/trivida/ai/chat.
 
 // Historique des paiements
 router.get('/payments', protect, async (req, res) => {

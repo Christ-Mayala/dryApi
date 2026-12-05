@@ -43,9 +43,11 @@ const ReferralSchema = new mongoose.Schema({
 });
 
 // Index composés
-ReferralSchema.index({ referralCode: 1 });
+// `referralCode` a déjà un index via `unique: true` (champ), et
+// `referredUserId` via l'index unique partiel ci-dessous : les redéclarer ici
+// créait deux index concurrents par champ (avertissement Mongoose au démarrage,
+// et options comme `unique` silencieusement ignorées sur le doublon).
 ReferralSchema.index({ referrerId: 1, status: 1 });
-ReferralSchema.index({ referredUserId: 1 });
 
 // Index unique PARTIEL : un filleul ne peut être lié à QU'UN SEUL parrain.
 // Les documents avec referredUserId null/sans champ sont exclus du contraintes.
