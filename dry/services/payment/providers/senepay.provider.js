@@ -229,6 +229,20 @@ class SenePayProvider extends BaseProvider {
    * @param {string} token - Token retourné par initiateDirectPayment
    */
   async getDirectPaymentStatus(token) {
+    // Token sandbox (clé test) : SenePay ne stocke pas ces paiements côté serveur,
+    // le statut "Completed" est déjà renvoyé par initiateDirectPayment.
+    // On évite donc l'appel réseau qui retournerait 404.
+    if (typeof token === 'string' && token.startsWith('SANDBOX_')) {
+      this.log(`Direct payin status (sandbox) : Completed | token=${token}`, 'info');
+      return {
+        success: true,
+        status: 'Completed',
+        amount: 0,
+        fees: 0,
+        netAmount: 0,
+        raw: { status: 'Completed', token },
+      };
+    }
     try {
       const data = await this._request('GET', `/api/v1/${token}/status`);
       return {

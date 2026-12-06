@@ -34,6 +34,14 @@ const emailService = require('../../services/auth/email.service');
 const { sendAlert } = require('../../services/alert/alert.service');
 const notificationService = require('../../services/notification/notification.service');
 const getModel = require('../../core/factories/modelFactory');
+const {
+  resolvePlanPrice,
+  validatePlanAmount,
+  subscriptionDays,
+  findDuplicatePayment,
+  computePremiumUntil,
+  buildIdempotentFilter,
+} = require('../../../dryApp/Trivida/features/payments/senepayEntitlement.service');
 
 const router = express.Router();
 
@@ -78,6 +86,84 @@ const requireSenePayConfig = (req, res, next) => {
   next();
 };
 
+/**
+ * Active un abonnement de façon idempotente et à prix serveur.
+ *
+ * - Valide le plan (premium/business uniquement) et le montant contre le
+ *   registre backend. En sandbox dev, seul l'écart de montant est toléré
+ *   (le provider peut renvoyer 0), jamais un plan non vendable.
+ * - Refuse d'activer sans clé de déduplication (orderReference/transactionId).
+ * - Prolonge depuis la fin future existante ; un rejeu ne modifie rien
+ *   (garde atomique `$ne` sur paymentHistory + vérification préalable).
+ *
+ * @returns {Promise<{ok:boolean, reason?:string, duplicate?:boolean,
+ *                    plan?:string, premiumUntil?:Date, amount?:number}>}
+ */
+const activateSubscription = async ({
+  User, userId, plan, billingMode, amount, currency,
+  orderReference, transactionId, paidAt, allowSandbox = false,
+}) => {
+  const resolved = resolvePlanPrice(plan, billingMode);
+  if (!resolved) return { ok: false, reason: 'plan_not_purchasable' };
+
+  const verified = validatePlanAmount(resolved.plan, resolved.billingMode, amount);
+  if (!verified.ok) {
+    // En sandbox de développement, le provider peut ne pas renvoyer le montant.
+    const sandboxAmountMissing = allowSandbox && verified.reason === 'amount_invalid';
+    const sandboxMismatch = allowSandbox && verified.reason === 'amount_mismatch';
+    if (!sandboxAmountMissing && !sandboxMismatch) {
+      return {
+        ok: false,
+        reason: verified.reason,
+        expected: verified.expected,
+        got: verified.got,
+      };
+    }
+  }
+
+  const dedup = { orderReference: orderReference || null, transactionId: transactionId || null };
+  if (!dedup.orderReference && !dedup.transactionId) {
+    return { ok: false, reason: 'missing_dedup_key' };
+  }
+
+  const user = await User.findById(userId).select('premiumUntil paymentHistory').lean();
+  if (!user) return { ok: false, reason: 'user_not_found' };
+  if (findDuplicatePayment(user.paymentHistory, dedup)) {
+    return { ok: false, reason: 'duplicate', duplicate: true };
+  }
+
+  const days = subscriptionDays(resolved.billingMode);
+  const premiumUntil = computePremiumUntil(Date.now(), user.premiumUntil, days);
+  const filter = buildIdempotentFilter(userId, dedup);
+  const paymentEntry = {
+    plan: resolved.plan,
+    amount: resolved.price,
+    currency: currency || DEFAULT_CURRENCY,
+    billingMode: resolved.billingMode,
+    status: 'completed',
+    orderReference: dedup.orderReference,
+    transactionId: dedup.transactionId,
+    createdAt: paidAt ? new Date(paidAt) : new Date(),
+  };
+
+  const updateResult = await User.updateOne(filter, {
+    $set:  { isPremium: true, premiumPlan: resolved.plan, premiumUntil },
+    $push: {
+      paymentHistory: {
+        $each: [paymentEntry],
+        $slice: -50,
+      },
+    },
+  });
+
+  // modifiedCount = 0 → un rejeu concurrent a gagné la course : aucun effet.
+  if (!updateResult || updateResult.modifiedCount === 0) {
+    return { ok: false, reason: 'duplicate', duplicate: true };
+  }
+
+  return { ok: true, plan: resolved.plan, premiumUntil, amount: resolved.price };
+};
+
 // ─────────────────────────────────────────────────────────────────
 // PAYIN — CHECKOUT HÉBERGÉ
 // ─────────────────────────────────────────────────────────────────
@@ -103,15 +189,26 @@ router.post('/checkout/session', requireSenePayConfig, protect, async (req, res)
       plan, billingMode,
     } = req.body;
 
-    if (!amount) {
-      return sendResponse(res, null, 'amount est requis', false, undefined, 400);
+    // Prix et plan sont imposés par le serveur : le client ne peut ni choisir
+    // un plan non vendable ni payer moins que le tarif du registre.
+    const priceCheck = validatePlanAmount(plan, billingMode, amount);
+    if (!priceCheck.ok) {
+      return sendResponse(
+        res,
+        { reason: priceCheck.reason, expected: priceCheck.expected ?? null, got: priceCheck.got ?? null },
+        'Plan ou montant invalide',
+        false,
+        undefined,
+        400
+      );
     }
 
     const orderReference = generateOrderReference();
-    const subscriptionDays = billingMode === 'annual' ? 365 : 30;
+    const subscriptionDaysCount = subscriptionDays(priceCheck.billingMode);
 
     const result = await senepay.createCheckoutSession({
-      amount, currency, orderReference, country, description,
+      amount: priceCheck.price,
+      currency, orderReference, country, description,
       successUrl, cancelUrl,
       webhookUrl: webhookUrl || process.env.SENEPAY_WEBHOOK_URL,
       expiresInMinutes,
@@ -119,9 +216,9 @@ router.post('/checkout/session', requireSenePayConfig, protect, async (req, res)
         userId:    String(req.user._id),
         userName:  req.user.name  || '',
         userEmail: req.user.email || '',
-        plan:      plan || 'premium',
-        billingMode: billingMode || 'monthly',
-        subscriptionDays: String(subscriptionDays),
+        plan:      priceCheck.plan,
+        billingMode: priceCheck.billingMode,
+        subscriptionDays: String(subscriptionDaysCount),
       },
     });
 
@@ -181,29 +278,50 @@ router.post('/checkout/:token/activate', requireSenePayConfig, protect, async (r
     const shouldActivate = isComplete || (forceSandbox && process.env.NODE_ENV !== 'production');
 
     if (shouldActivate && req.user?._id) {
-      const subscriptionDays = billingMode === 'annual' ? 365 : 30;
-      const premiumUntil     = new Date(Date.now() + subscriptionDays * 24 * 60 * 60 * 1000);
-      const amount           = result.raw?.amount || 0;
-      const orderReference   = result.raw?.orderReference || req.params.token;
-      const transactionId    = result.raw?.payment?.transactionId || result.raw?.transactionId || null;
+      const sessionMeta    = result.raw?.metadata || {};
+      const resolvedPlan   = sessionMeta.plan || plan;
+      const resolvedMode   = sessionMeta.billingMode || billingMode;
+      const amount         = result.raw?.amount ?? result.amount ?? 0;
+      const orderReference = result.raw?.orderReference || req.params.token;
+      const transactionId  = result.raw?.payment?.transactionId || result.raw?.transactionId || null;
+      const allowSandbox   = !!forceSandbox && process.env.NODE_ENV !== 'production';
 
       const User = req.getModel ? req.getModel('User') : getModel('Trivida', 'User');
-      await User.findByIdAndUpdate(req.user._id, {
-        $set:  { isPremium: true, premiumPlan: plan, premiumUntil },
-        $push: {
-          paymentHistory: {
-            $each: [{
-              plan, amount, currency: result.raw?.currency || 'XAF',
-              billingMode, status: 'completed',
-              orderReference, transactionId,
-              createdAt: new Date(),
-            }],
-            $slice: -50, // Garder les 50 derniers paiements max
-          },
-        },
+      const activation = await activateSubscription({
+        User,
+        userId: req.user._id,
+        plan: resolvedPlan,
+        billingMode: resolvedMode,
+        amount,
+        currency: result.raw?.currency || DEFAULT_CURRENCY,
+        orderReference,
+        transactionId,
+        paidAt: result.raw?.payment?.paidAt,
+        allowSandbox,
       });
-      logger(`[SenePay] Plan "${plan}" activé pour userId=${req.user._id} (forceSandbox=${forceSandbox})`, 'info');
-      return sendResponse(res, { activated: true, plan, premiumUntil, status: result.status }, 'Plan activé');
+
+      if (!activation.ok) {
+        if (activation.duplicate) {
+          logger(`[SenePay] Activate ignoré (déjà activé) ref=${orderReference}`, 'info');
+          return sendResponse(res, { activated: false, duplicate: true, status: result.status }, 'Paiement déjà traité');
+        }
+        logger(`[SenePay] Activate refusé ref=${orderReference} : ${activation.reason}`, 'warning');
+        return sendResponse(
+          res,
+          { reason: activation.reason, expected: activation.expected ?? null, got: activation.got ?? null },
+          'Activation refusée',
+          false,
+          undefined,
+          400
+        );
+      }
+
+      logger(`[SenePay] Plan "${activation.plan}" activé pour userId=${req.user._id} (forceSandbox=${forceSandbox})`, 'info');
+      return sendResponse(
+        res,
+        { activated: true, plan: activation.plan, premiumUntil: activation.premiumUntil, status: result.status },
+        'Plan activé'
+      );
     }
 
     return sendResponse(res, { activated: false, status: result.status }, 'Paiement en attente');
@@ -241,22 +359,48 @@ router.post('/pay', requireSenePayConfig, protect, async (req, res) => {
       countryCode = DEFAULT_COUNTRY,
       currency    = DEFAULT_CURRENCY,
       customerName, otpCode, returnUrl, cancelUrl, webhookUrl,
+      plan, billingMode,
     } = req.body;
 
     if (!amount || !operator || !customerPhone) {
       return sendResponse(res, null, 'amount, operator et customerPhone sont requis', false, undefined, 400);
     }
 
+    // Si un plan d'abonnement est fourni, le montant doit correspondre au tarif
+    // serveur. Sans plan, l'appel reste un paiement générique (aucun droit activé).
+    let chargedAmount = amount;
+    let planMetadata = {};
+    if (plan) {
+      const priceCheck = validatePlanAmount(plan, billingMode, amount);
+      if (!priceCheck.ok) {
+        return sendResponse(
+          res,
+          { reason: priceCheck.reason, expected: priceCheck.expected ?? null, got: priceCheck.got ?? null },
+          'Plan ou montant invalide',
+          false,
+          undefined,
+          400
+        );
+      }
+      chargedAmount = priceCheck.price;
+      planMetadata = {
+        plan: priceCheck.plan,
+        billingMode: priceCheck.billingMode,
+        subscriptionDays: String(subscriptionDays(priceCheck.billingMode)),
+      };
+    }
+
     const orderId = generateOrderReference();
 
     const result = await senepay.initiateDirectPayment({
-      amount, currency, countryCode, operator, customerPhone,
+      amount: chargedAmount, currency, countryCode, operator, customerPhone,
       orderId, customerName, otpCode, returnUrl, cancelUrl,
       webhookUrl: webhookUrl || process.env.SENEPAY_WEBHOOK_URL,
       metadata: {
         userId:    String(req.user._id),
         userName:  req.user.name  || '',
         userEmail: req.user.email || '',
+        ...planMetadata,
       },
     });
 
@@ -282,6 +426,86 @@ router.get('/pay/:token/status', requireSenePayConfig, protect, async (req, res)
     sendResponse(res, result, 'Statut paiement');
   } catch (err) {
     logger(`[SenePay] pay status erreur : ${err.message}`, 'error');
+    sendResponse(res, null, 'Erreur serveur', false, undefined, 500);
+  }
+});
+
+/**
+ * POST /api/v1/senepay/pay/:token/activate
+ * Vérifie le statut du paiement direct ET active le plan si Completed.
+ * En dev (forceSandbox=true), active même si statut = "Pending".
+ * Body : { plan?, billingMode?, forceSandbox? }
+ * Auth : JWT requis
+ */
+router.post('/pay/:token/activate', requireSenePayConfig, protect, async (req, res) => {
+  try {
+    const { plan = 'premium', billingMode = 'monthly', forceSandbox = false } = req.body;
+
+    const result = await senepay.getDirectPaymentStatus(req.params.token);
+    if (!result.success) {
+      return sendResponse(res, null, result.error || 'Paiement introuvable', false, undefined, 404);
+    }
+
+    const status = (result.status || '').toLowerCase();
+    const isComplete = status === 'completed' || status === 'complete';
+    const isFailed = status === 'failed' || status === 'cancelled' || status === 'expired';
+
+    if (isFailed) {
+      return sendResponse(res, { status: result.status }, 'Paiement échoué ou annulé', false, undefined, 400);
+    }
+
+    const shouldActivate = isComplete || (forceSandbox && process.env.NODE_ENV !== 'production');
+
+    if (shouldActivate && req.user?._id) {
+      const meta           = result.raw?.metadata || {};
+      const resolvedPlan   = meta.plan || plan;
+      const resolvedMode   = meta.billingMode || billingMode;
+      const amount         = result.amount ?? result.raw?.amount ?? 0;
+      const transactionId  = result.raw?.transactionId || result.raw?.payment?.transactionId || req.params.token;
+      const orderReference = result.raw?.orderReference || req.params.token;
+      const allowSandbox   = !!forceSandbox && process.env.NODE_ENV !== 'production';
+
+      const User = req.getModel ? req.getModel('User') : getModel('Trivida', 'User');
+      const activation = await activateSubscription({
+        User,
+        userId: req.user._id,
+        plan: resolvedPlan,
+        billingMode: resolvedMode,
+        amount,
+        currency: result.raw?.currency || DEFAULT_CURRENCY,
+        orderReference,
+        transactionId,
+        paidAt: result.raw?.payment?.paidAt,
+        allowSandbox,
+      });
+
+      if (!activation.ok) {
+        if (activation.duplicate) {
+          logger(`[SenePay] Direct activate ignoré (déjà activé) ref=${orderReference}`, 'info');
+          return sendResponse(res, { activated: false, duplicate: true, status: result.status }, 'Paiement déjà traité');
+        }
+        logger(`[SenePay] Direct activate refusé ref=${orderReference} : ${activation.reason}`, 'warning');
+        return sendResponse(
+          res,
+          { reason: activation.reason, expected: activation.expected ?? null, got: activation.got ?? null },
+          'Activation refusée',
+          false,
+          undefined,
+          400
+        );
+      }
+
+      logger(`[SenePay] Plan "${activation.plan}" activé (direct pay) pour userId=${req.user._id} (forceSandbox=${forceSandbox})`, 'info');
+      return sendResponse(
+        res,
+        { activated: true, plan: activation.plan, premiumUntil: activation.premiumUntil, status: result.status },
+        'Plan activé'
+      );
+    }
+
+    return sendResponse(res, { activated: false, status: result.status }, 'Paiement en attente');
+  } catch (err) {
+    logger(`[SenePay] pay activate erreur : ${err.message}`, 'error');
     sendResponse(res, null, 'Erreur serveur', false, undefined, 500);
   }
 });
@@ -475,30 +699,33 @@ router.post('/webhooks/payin', async (req, res) => {
       const operator = payload.payment?.operator || '-';
       const paidAt   = payload.payment?.paidAt   || payload.timestamp || new Date().toISOString();
 
-      // 0. Activer le plan Premium sur l'utilisateur + historique
+      // 0. Activer le plan sur l'utilisateur + historique (idempotent, prix serveur)
       if (userId) {
         try {
-          const plan             = payload.metadata?.plan             || 'premium';
-          const billingMode      = payload.metadata?.billingMode      || 'monthly';
-          const subscriptionDays = parseInt(payload.metadata?.subscriptionDays || '30', 10);
-          const premiumUntil     = new Date(Date.now() + subscriptionDays * 24 * 60 * 60 * 1000);
+          const plan        = payload.metadata?.plan        || 'premium';
+          const billingMode = payload.metadata?.billingMode || 'monthly';
 
           const User = getModel('Trivida', 'User');
-          await User.findByIdAndUpdate(userId, {
-            $set:  { isPremium: true, premiumPlan: plan, premiumUntil },
-            $push: {
-              paymentHistory: {
-                $each: [{
-                  plan, amount, currency: currency || DEFAULT_CURRENCY,
-                  billingMode, status: 'completed',
-                  orderReference, transactionId,
-                  createdAt: new Date(paidAt),
-                }],
-                $slice: -50,
-              },
-            },
+          const activation = await activateSubscription({
+            User,
+            userId,
+            plan,
+            billingMode,
+            amount,
+            currency: currency || DEFAULT_CURRENCY,
+            orderReference,
+            transactionId,
+            paidAt,
+            allowSandbox: false,
           });
-          logger(`[SenePay] Plan "${plan}" activé pour userId=${userId} jusqu'au ${premiumUntil.toISOString()}`, 'info');
+
+          if (activation.ok) {
+            logger(`[SenePay] Plan "${activation.plan}" activé pour userId=${userId} jusqu'au ${activation.premiumUntil.toISOString()}`, 'info');
+          } else if (activation.duplicate) {
+            logger(`[SenePay] Webhook rejoué ignoré (déjà activé) ref=${orderReference}`, 'info');
+          } else {
+            logger(`[SenePay] Webhook activation refusée ref=${orderReference} : ${activation.reason} (attendu=${activation.expected ?? '-'}, reçu=${activation.got ?? '-'})`, 'warning');
+          }
         } catch (activationErr) {
           logger(`[SenePay] Erreur activation plan pour userId=${userId}: ${activationErr.message}`, 'error');
         }
