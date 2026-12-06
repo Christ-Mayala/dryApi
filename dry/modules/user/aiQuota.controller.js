@@ -35,33 +35,20 @@ const getNextMidnight = () => {
   return midnight;
 };
 
-// ── Limite globale actuelle : 5 requêtes/jour pour tous les utilisateurs
-// utilisant la clé globale (FREELLM_API_KEY).
-// Si l'utilisateur a sa propre clé FreeLLM → illimité côté serveur,
-// FreeLLM utilise son propre quota.
-//
-// ── Ancienne logique par plans (à réactiver quand le freemium sera relancé) ──
-/*
-const PLAN_LIMITS = {
-  community: 20,
-  pro:       100,
-  enterprise: -1,  // Illimité
-  starter:   50,
-  free:      20,
-  premium:   100,
-  business:  200,
-  standard:  50,
+// ── Quotas quotidiens par plan (clé globale FreeLLM) ──
+const PLAN_DAILY_LIMITS = {
+  free: 3,
+  basic: 3,
+  premium: 20,
+  business: 50,
 };
-const _getDailyLimitByPlan = (plan) => {
-  const limit = PLAN_LIMITS[plan];
-  if (limit === -1) return Infinity;
-  return limit !== undefined ? limit : PLAN_LIMITS.community;
+const getDailyLimit = (plan) => {
+  const limit = PLAN_DAILY_LIMITS[plan];
+  return typeof limit === 'number' ? limit : PLAN_DAILY_LIMITS.free;
 };
-*/
 
-// ── Mode ouvert Play Store : limite fixe 5 req/jour par utilisateur ──
-const GLOBAL_DAILY_LIMIT = 5;
-const getDailyLimit = (_plan) => GLOBAL_DAILY_LIMIT;
+// Plafond du bonus de parrainage.
+const MAX_REFERRAL_AI_BONUS = 5;
 
 /**
  * GET /ai-quota
@@ -96,11 +83,11 @@ exports.getAiQuota = asyncHandler(async (req, res) => {
         aiRequestsResetAt: getNextMidnight(),
       },
     },
-    { returnDocument: 'after', select: 'aiRequestsToday aiRequestsResetAt premiumPlan' }
+    { returnDocument: 'after', select: 'aiRequestsToday aiRequestsResetAt premiumPlan aiBonusRequests' }
   );
 
   if (!user) {
-    user = await User.findById(userId).select('aiRequestsToday aiRequestsResetAt premiumPlan');
+    user = await User.findById(userId).select('aiRequestsToday aiRequestsResetAt premiumPlan aiBonusRequests');
   }
 
   if (!user) {
@@ -114,8 +101,8 @@ exports.getAiQuota = asyncHandler(async (req, res) => {
     return sendResponse(res, { remaining: -1, dailyLimit: -1, resetAt: user.aiRequestsResetAt, unlimited: true });
   }
 
-  // Bonus IA permanent (parrainage, défis…) : s'ajoute au quota de base du jour
-  const bonus = user.aiBonusRequests || 0;
+  // Bonus IA permanent (parrainage, défis…) : s'ajoute au quota de base du jour, plafonné
+  const bonus = Math.min(user.aiBonusRequests || 0, MAX_REFERRAL_AI_BONUS);
   const totalLimit = dailyLimit + bonus;
 
   const remaining = Math.max(0, totalLimit - (user.aiRequestsToday || 0));
@@ -152,8 +139,6 @@ exports.getAiQuota = asyncHandler(async (req, res) => {
 exports.consumeAiRequest = asyncHandler(async (req, res) => {
   const User = req.getModel('User');
   const userId = req.user._id;
-  const plan = req.user.premiumPlan || 'free';
-  const dailyLimit = getDailyLimit(plan);
   const now = new Date();
   const nextMidnight = getNextMidnight();
 
@@ -177,32 +162,29 @@ exports.consumeAiRequest = asyncHandler(async (req, res) => {
     }
   );
 
-  // ── Plan illimité (Enterprise) : pas d'incrémentation, toujours OK ──
-  if (dailyLimit === Infinity) {
-    return sendResponse(res, { remaining: -1, dailyLimit: -1, unlimited: true });
-  }
-
   // ── Etape 2 : Incrementation atomique du compteur ──
-  // findOneAndUpdate avec $lt: totalLimit fait office de verrou :
-  // MongoDB serialise les ecritures sur le meme document, donc
-  // deux requetes simultanees ne peuvent PAS passer le $lt ensemble.
-  // La condition et l'increment sont atomiques (meme operation).
-  // totalLimit = quota de base + bonus permanent (parrainage, défis…)
-  let limitDoc = null;
-  if (dailyLimit !== Infinity) {
-    limitDoc = await User.findById(userId).select('aiBonusRequests');
-  }
-  const totalLimit = dailyLimit === Infinity ? Infinity : dailyLimit + (limitDoc?.aiBonusRequests || 0);
-
+  // La condition $expr calcule la limite effective (plan + bonus plafonné)
+  // DANS la même opération que le $inc → élimine la race TOCTOU.
   const result = await User.findOneAndUpdate(
     {
       _id: userId,
-      aiRequestsToday: { $lt: totalLimit },
+      $expr: {
+        $lt: [
+          { $ifNull: ['$aiRequestsToday', 0] },
+          {
+            $add: [
+              { $switch: { branches: [
+                  { case: { $eq: ['$premiumPlan', 'premium'] }, then: 20 },
+                  { case: { $eq: ['$premiumPlan', 'business'] }, then: 50 },
+                ], default: 3 } },
+              { $min: [ { $ifNull: ['$aiBonusRequests', 0] }, MAX_REFERRAL_AI_BONUS ] },
+            ],
+          },
+        ],
+      },
     },
-    {
-      $inc: { aiRequestsToday: 1 },
-    },
-    { returnDocument: 'after', select: 'aiRequestsToday aiRequestsResetAt' }
+    { $inc: { aiRequestsToday: 1 } },
+    { returnDocument: 'after', select: 'aiRequestsToday aiRequestsResetAt premiumPlan aiBonusRequests' }
   );
 
   if (!result) {
@@ -212,15 +194,20 @@ exports.consumeAiRequest = asyncHandler(async (req, res) => {
     }
 
     const user = await User.findById(userId).select('aiRequestsToday aiRequestsResetAt premiumPlan aiBonusRequests');
-    const totalLimit2 = dailyLimit + (user?.aiBonusRequests || 0);
+    const baseLimit = getDailyLimit(user?.premiumPlan);
+    const bonus = Math.min(user?.aiBonusRequests || 0, MAX_REFERRAL_AI_BONUS);
+    const totalLimit = baseLimit + bonus;
     return sendResponse(
       res,
-      { remaining: 0, dailyLimit: totalLimit2, baseLimit: dailyLimit, bonus: user?.aiBonusRequests || 0, resetAt: user?.aiRequestsResetAt || nextMidnight, quotaExceeded: true },
+      { remaining: 0, dailyLimit: totalLimit, baseLimit, bonus, resetAt: user?.aiRequestsResetAt || nextMidnight, quotaExceeded: true },
       'Limite de requetes IA atteinte. Revenez demain, parraine un ami pour +1 requete, ou passez a un forfait superieur.',
       false, undefined, 429
     );
   }
 
+  const baseLimit = getDailyLimit(result.premiumPlan);
+  const bonus = Math.min(result.aiBonusRequests || 0, MAX_REFERRAL_AI_BONUS);
+  const totalLimit = baseLimit + bonus;
   const remaining = Math.max(0, totalLimit - (result.aiRequestsToday || 0));
-  return sendResponse(res, { remaining, dailyLimit: totalLimit, baseLimit: dailyLimit, bonus: limitDoc?.aiBonusRequests || 0, resetAt: result.aiRequestsResetAt || nextMidnight });
+  return sendResponse(res, { remaining, dailyLimit: totalLimit, baseLimit, bonus, resetAt: result.aiRequestsResetAt || nextMidnight });
 });

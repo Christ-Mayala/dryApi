@@ -5,6 +5,7 @@ const router = express.Router();
 // 1. Import des contrôleurs (login, register, profil)
 const { login, register, getMe, updateMe, changePassword, requestPasswordReset, verifyResetCode, resetPassword, refresh, logout } = require('./auth.controller');
 const { getAiQuota, consumeAiRequest } = require('./aiQuota.controller');
+const entitlementsController = require('../../dryApp/Trivida/features/auth/controller/entitlements.controller');
 
 
 const upload = require('../../services/cloudinary/cloudinary.service');
@@ -73,6 +74,9 @@ router.post('/password-reset/reset', authLimiter, resetPassword);
 
 // IA Quota (protege par JWT + audit)
 router.get('/ai-quota', protect, withAudit('TRIVIDA_AI_QUOTA'), getAiQuota);
+
+// Droits effectifs (source de vérité backend)
+router.get('/entitlements', protect, withAudit('TRIVIDA_ENTITLEMENTS'), entitlementsController.getEntitlements);
 router.post('/ai-request', protect, withAudit('TRIVIDA_AI_REQUEST'), consumeAiRequest);
 
 // REMOVED: exposition de FREELLM_API_KEY (fuite de secret). IA globale via proxy /api/v1/trivida/ai/chat.

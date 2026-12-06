@@ -51,7 +51,7 @@ const run = async () => {
         role: { type: String, enum: ['user', 'admin', 'superadmin'], default: 'user' },
         status: { type: String, enum: ['active', 'inactive', 'deleted'], default: 'active' },
         isPremium: { type: Boolean, default: false },
-        premiumPlan: { type: String, enum: ['free', 'basic', 'premium'], default: 'free' },
+        premiumPlan: { type: String, enum: ['free', 'basic', 'premium', 'business'], default: 'free' },
         preferences: {
             currency: { type: String, default: 'XAF' },
             language: { type: String, default: 'fr' },

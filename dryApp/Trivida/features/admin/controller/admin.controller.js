@@ -167,7 +167,7 @@ exports.getUsers = asyncHandler(async (req, res) => {
     }
     
     // Filtre par plan
-    if (req.query.plan && ['free', 'basic', 'premium'].includes(req.query.plan)) {
+    if (req.query.plan && ['free', 'basic', 'premium', 'business'].includes(req.query.plan)) {
         filter.premiumPlan = req.query.plan;
     }
     
@@ -216,7 +216,7 @@ exports.getUsersEnriched = asyncHandler(async (req, res) => {
         const searchRegex = new RegExp(req.query.search, 'i');
         filter.$or = [{ name: searchRegex }, { email: searchRegex }];
     }
-    if (req.query.plan && ['free', 'basic', 'premium'].includes(req.query.plan)) {
+    if (req.query.plan && ['free', 'basic', 'premium', 'business'].includes(req.query.plan)) {
         filter.premiumPlan = req.query.plan;
     }
     if (req.query.status && ['active', 'inactive', 'deleted'].includes(req.query.status)) {
@@ -382,7 +382,7 @@ exports.updateUserPlan = asyncHandler(async (req, res) => {
     const User = req.getModel('User');
     const { plan, duration } = req.body;
     
-    if (!plan || !['free', 'basic', 'premium'].includes(plan)) {
+    if (!plan || !['free', 'basic', 'premium', 'business'].includes(plan)) {
         throw httpError('Plan invalide. Valeurs acceptées: free, basic, premium', 400);
     }
     
@@ -946,7 +946,7 @@ exports.exportUsers = asyncHandler(async (req, res) => {
         const searchRegex = new RegExp(req.query.search, 'i');
         filter.$or = [{ name: searchRegex }, { email: searchRegex }];
     }
-    if (req.query.plan && ['free', 'basic', 'premium'].includes(req.query.plan)) {
+    if (req.query.plan && ['free', 'basic', 'premium', 'business'].includes(req.query.plan)) {
         filter.premiumPlan = req.query.plan;
     }
     if (req.query.status && ['active', 'inactive', 'deleted'].includes(req.query.status)) {
@@ -1519,7 +1519,7 @@ exports.getPerformanceDashboard = asyncHandler(async (req, res) => {
         // Sync
         sync: { today: usersSyncToday, week: usersSyncWeek, neverSynced: usersNeverSynced, devices: totalDeviceIds, syncRate },
         // IA
-        ai: { requestsToday: aiRequestsToday, activeUsers: usersWithAI, quotaReached: usersQuotaReached, quotaLimit: settings?.aiQuotaPerDay || 5 },
+        ai: { requestsToday: aiRequestsToday, activeUsers: usersWithAI, quotaReached: usersQuotaReached, quotaLimit: settings?.aiQuotaPerDay || 3 },
         // Entités
         entities: { transactions: totalTransactions, customers: totalCustomers, activities: totalActivities, debts: totalDebts, savingsGoals: totalSavingsGoals, invoices: totalInvoices, stocks: totalStocks, products: totalProducts, businessProfiles: totalBusinessProfiles },
         // Revenus

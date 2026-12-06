@@ -30,6 +30,9 @@ const REWARD_NEW_USER = config.REFERRAL.rewardNewUser;
 const REWARD_REFERRER = config.REFERRAL.rewardReferrer;
 const ACTIVITY_THRESHOLD = config.REFERRAL.activityThreshold;
 
+// Plafond du bonus IA cumulé via parrainage (évite une accumulation illimitée).
+const MAX_REFERRAL_AI_BONUS = 5;
+
 // ─── CODES D'ERREUR MÉTIER ────────────────────────────────────────────────
 const E = {
   REFERRAL_CODE_REQUIRED: 'REFERRAL_CODE_REQUIRED',
@@ -404,8 +407,9 @@ exports.claimReferral = asyncHandler(async (req, res) => {
   const User = getTrividaUserModel(req);
   if (User) {
     try {
-      await User.findByIdAndUpdate(
-        userId,
+      // Bonus plafonné : on n'incrémente que si le plafond n'est pas atteint.
+      await User.findOneAndUpdate(
+        { _id: userId, aiBonusRequests: { $lt: MAX_REFERRAL_AI_BONUS } },
         { $inc: { aiBonusRequests: REWARD_NEW_USER } },
         { new: true }
       );
@@ -492,8 +496,8 @@ exports.maybeActivateRewardForUser = async function (referredUserId) {
 
     // $inc unique du parrain (protégé par le verrou atomique ci-dessus).
     if (User) {
-      await User.findByIdAndUpdate(
-        referral.referrerId,
+      await User.findOneAndUpdate(
+        { _id: referral.referrerId, aiBonusRequests: { $lt: MAX_REFERRAL_AI_BONUS } },
         { $inc: { aiBonusRequests: REWARD_REFERRER } }
       );
       console.log(`🎁 [Referral] Parrain ${referral.referrerId} récompensé (+${REWARD_REFERRER} requête IA) via filleul ${referredUserId} (${txCount} transactions)`);
@@ -578,8 +582,8 @@ exports.activateReward = asyncHandler(async (req, res) => {
   const User = getTrividaUserModel(req);
   if (User) {
     try {
-      await User.findByIdAndUpdate(
-        referral.referrerId,
+      await User.findOneAndUpdate(
+        { _id: referral.referrerId, aiBonusRequests: { $lt: MAX_REFERRAL_AI_BONUS } },
         { $inc: { aiBonusRequests: REWARD_REFERRER } },
         { new: true }
       );

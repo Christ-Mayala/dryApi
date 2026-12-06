@@ -70,6 +70,7 @@ describe('Referral Controller (audit sécurité)', () => {
     mockUser = {
       findById: jest.fn(),
       findByIdAndUpdate: jest.fn(),
+      findOneAndUpdate: jest.fn(),
     };
 
     req = {
@@ -147,7 +148,7 @@ describe('Referral Controller (audit sécurité)', () => {
       mockReferral.findOneAndUpdate.mockResolvedValue(
         buildReferral({ referredUserId: 'FILLEUL_ID', referredEmail: 'filleul@test.com', status: 'completed' })
       );
-      mockUser.findByIdAndUpdate.mockResolvedValue({ _id: 'FILLEUL_ID', aiBonusRequests: 1 });
+      mockUser.findOneAndUpdate.mockResolvedValue({ _id: 'FILLEUL_ID', aiBonusRequests: 1 });
 
       const res = makeResponse();
       await referralController.claimReferral(req, res, jest.fn());
@@ -161,12 +162,12 @@ describe('Referral Controller (audit sécurité)', () => {
         expect.objectContaining({ $set: expect.objectContaining({ referredUserId: 'FILLEUL_ID', status: 'completed' }) }),
         { new: true }
       );
-      expect(mockUser.findByIdAndUpdate).toHaveBeenCalledWith(
-        'FILLEUL_ID',
+      expect(mockUser.findOneAndUpdate).toHaveBeenCalledWith(
+        { _id: 'FILLEUL_ID', aiBonusRequests: { $lt: 5 } },
         { $inc: { aiBonusRequests: config.REFERRAL.rewardNewUser } },
         { new: true }
       );
-      expect(mockUser.findByIdAndUpdate).toHaveBeenCalledTimes(1);
+      expect(mockUser.findOneAndUpdate).toHaveBeenCalledTimes(1);
     });
 
     it("7. Re-réclamation d'un code déjà utilisé par un AUTRE → REFERRAL_ALREADY_CLAIMED", async () => {
@@ -178,7 +179,7 @@ describe('Referral Controller (audit sécurité)', () => {
       await expect(referralController.claimReferral(req, res, jest.fn())).rejects.toThrow(
         'Ce code de parrainage a déjà été utilisé.'
       );
-      expect(mockUser.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(mockUser.findOneAndUpdate).not.toHaveBeenCalled();
     });
 
     it('8. Retry réseau idempotent → déjàClaimed sans double crédit', async () => {
@@ -191,7 +192,7 @@ describe('Referral Controller (audit sécurité)', () => {
       expect(sendResponse).toHaveBeenCalled();
       const payload = sendResponse.mock.calls[0][1];
       expect(payload.alreadyClaimed).toBe(true);
-      expect(mockUser.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(mockUser.findOneAndUpdate).not.toHaveBeenCalled();
     });
 
     it('9. Course simultanée perdante → REFERRAL_ALREADY_CLAIMED sans double crédit', async () => {
@@ -213,7 +214,7 @@ describe('Referral Controller (audit sécurité)', () => {
       await expect(referralController.claimReferral(req, res, jest.fn())).rejects.toThrow(
         'Ce code de parrainage a déjà été utilisé.'
       );
-      expect(mockUser.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(mockUser.findOneAndUpdate).not.toHaveBeenCalled();
     });
 
     it('10. Montant manipulé dans le body → ignoré (montant serveur uniquement)', async () => {
@@ -236,8 +237,8 @@ describe('Referral Controller (audit sécurité)', () => {
         { new: true }
       );
       // Montant serveur (config), pas le 99999 du body.
-      expect(mockUser.findByIdAndUpdate).toHaveBeenCalledWith(
-        'FILLEUL_ID',
+      expect(mockUser.findOneAndUpdate).toHaveBeenCalledWith(
+        { _id: 'FILLEUL_ID', aiBonusRequests: { $lt: 5 } },
         { $inc: { aiBonusRequests: config.REFERRAL.rewardNewUser } },
         { new: true }
       );
@@ -261,7 +262,7 @@ describe('Referral Controller (audit sécurité)', () => {
       mockReferral.findOneAndUpdate.mockResolvedValue(buildReferral({ referredUserId: 'FILLEUL_ID' }));
       const res = makeResponse();
       await referralController.validateCode(req, res, jest.fn());
-      expect(mockUser.findByIdAndUpdate).toHaveBeenCalledTimes(1);
+      expect(mockUser.findOneAndUpdate).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -296,7 +297,7 @@ describe('Referral Controller (audit sécurité)', () => {
       // Le referral appartient à un AUTRE parrain → sans findOne, provenance non autorisée
       mockReferral.findOne.mockResolvedValue(null);
       await referralController.activateReward(req, res, jest.fn());
-      expect(mockUser.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(mockUser.findOneAndUpdate).not.toHaveBeenCalled();
       expect(sendResponse).toHaveBeenCalled();
     });
 
@@ -308,7 +309,7 @@ describe('Referral Controller (audit sécurité)', () => {
       mockReferral.findOneAndUpdate.mockResolvedValue(
         buildReferral({ status: 'rewarded', referrerId: 'PARRAIN_ID', referrerReward: 1, referrerRewardGranted: true })
       );
-      mockUser.findByIdAndUpdate.mockResolvedValue({ _id: 'PARRAIN_ID', aiBonusRequests: 1 });
+      mockUser.findOneAndUpdate.mockResolvedValue({ _id: 'PARRAIN_ID', aiBonusRequests: 1 });
 
       // Transactions du filleul → seuil atteint
       const mockTx = { countDocuments: jest.fn().mockResolvedValue(5) };
@@ -321,18 +322,18 @@ describe('Referral Controller (audit sécurité)', () => {
       const res = makeResponse();
       // Premier appel : succès
       await referralController.activateReward(req, res, jest.fn());
-      expect(mockUser.findByIdAndUpdate).toHaveBeenCalledWith(
-        'PARRAIN_ID',
+      expect(mockUser.findOneAndUpdate).toHaveBeenCalledWith(
+        { _id: 'PARRAIN_ID', aiBonusRequests: { $lt: 5 } },
         { $inc: { aiBonusRequests: config.REFERRAL.rewardReferrer } },
         { new: true }
       );
-      expect(mockUser.findByIdAndUpdate).toHaveBeenCalledTimes(1);
+      expect(mockUser.findOneAndUpdate).toHaveBeenCalledTimes(1);
 
       // Deuxième appel : le findOne (referrerRewardGranted:false) ne matche plus
       mockReferral.findOne.mockReset();
       mockReferral.findOne.mockResolvedValue(null);
       await referralController.activateReward(req, res, jest.fn());
-      expect(mockUser.findByIdAndUpdate).toHaveBeenCalledTimes(1); // toujours 1
+      expect(mockUser.findOneAndUpdate).toHaveBeenCalledTimes(1); // toujours 1
     });
   });
 });
