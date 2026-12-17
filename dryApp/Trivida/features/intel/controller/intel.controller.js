@@ -70,3 +70,90 @@ exports.upsertProfile = asyncHandler(async (req, res) => {
 
   return sendResponse(res, updated.intelProfile, 'Profil Intel mis à jour');
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/v1/trivida/intel/preferences
+// Pays, devise, budget mensuel et badges de l'utilisateur connecté.
+// Ces données servent à restaurer le profil sur un nouveau téléphone.
+// ─────────────────────────────────────────────────────────────────────────────
+exports.getPreferences = asyncHandler(async (req, res) => {
+  const User = req.getModel('User');
+  const user = await User.findById(req.user._id).select('preferences badges').lean();
+
+  if (!user) throw httpError('Utilisateur introuvable', 404);
+
+  return sendResponse(
+    res,
+    {
+      country: user.preferences?.country || null,
+      currency: user.preferences?.currency || null,
+      monthlyBudget: user.preferences?.monthlyBudget || 0,
+      badges: user.badges || [],
+    },
+    'Préférences récupérées'
+  );
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/v1/trivida/intel/preferences
+// Met à jour partiellement les préférences. Les badges sont FUSIONNÉS : une
+// liste partielle envoyée par un appareil n'efface jamais ceux d'un autre.
+// ─────────────────────────────────────────────────────────────────────────────
+exports.upsertPreferences = asyncHandler(async (req, res) => {
+  const User = req.getModel('User');
+  const { country, currency, monthlyBudget, badges } = req.body || {};
+  const updates = {};
+
+  if (typeof country === 'string' && country.trim()) {
+    updates['preferences.country'] = country.trim();
+  }
+  if (typeof currency === 'string' && currency.trim()) {
+    updates['preferences.currency'] = currency.trim().toUpperCase();
+  }
+  if (monthlyBudget !== undefined && monthlyBudget !== null) {
+    const amount = Number(monthlyBudget);
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw httpError('monthlyBudget doit être un nombre positif ou nul', 400);
+    }
+    updates['preferences.monthlyBudget'] = amount;
+  }
+
+  if (Array.isArray(badges)) {
+    const existing = await User.findById(req.user._id).select('badges').lean();
+    const byId = new Map();
+    for (const badge of [...(existing?.badges || []), ...badges]) {
+      const id = typeof badge === 'string' ? badge : badge?.id;
+      if (!id) continue;
+      const previous = byId.get(id) || {};
+      byId.set(id, {
+        id: String(id),
+        earnedAt: Number(badge?.earnedAt || previous.earnedAt || 0),
+        lostAt: Number(badge?.lostAt || previous.lostAt || 0),
+      });
+    }
+    updates.badges = [...byId.values()];
+  }
+
+  if (Object.keys(updates).length === 0) {
+    throw httpError('Aucune donnée à mettre à jour', 400);
+  }
+
+  const updated = await User.findByIdAndUpdate(
+    req.user._id,
+    { $set: updates },
+    { new: true, select: 'preferences badges' }
+  );
+
+  if (!updated) throw httpError('Utilisateur introuvable', 404);
+
+  return sendResponse(
+    res,
+    {
+      country: updated.preferences?.country || null,
+      currency: updated.preferences?.currency || null,
+      monthlyBudget: updated.preferences?.monthlyBudget || 0,
+      badges: updated.badges || [],
+    },
+    'Préférences enregistrées'
+  );
+});

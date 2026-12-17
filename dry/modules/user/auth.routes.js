@@ -5,7 +5,7 @@ const router = express.Router();
 // 1. Import des contrôleurs (login, register, profil)
 const { login, register, getMe, updateMe, changePassword, requestPasswordReset, verifyResetCode, resetPassword, refresh, logout } = require('./auth.controller');
 const { getAiQuota, consumeAiRequest } = require('./aiQuota.controller');
-const entitlementsController = require('../../dryApp/Trivida/features/auth/controller/entitlements.controller');
+const entitlementsController = require('../../../dryApp/Trivida/features/auth/controller/entitlements.controller');
 
 
 const upload = require('../../services/cloudinary/cloudinary.service');

@@ -93,12 +93,13 @@ describe('Sync Controller (multi-appareils)', () => {
 
         mockUserModel = {
             findByIdAndUpdate: jest.fn().mockResolvedValue({ _id: USER_ID }),
+            updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
         };
 
         req = {
             body: { operations: [] },
             query: {},
-            user: { _id: USER_ID, lastSyncAt: null },
+            user: { _id: USER_ID, premiumPlan: 'premium', lastSyncAt: null },
             getModel: jest.fn((name) => {
                 if (name === 'User') return mockUserModel;
                 if (name === 'TrividaInvoice') return mockInvoiceModel;

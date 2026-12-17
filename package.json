@@ -54,7 +54,8 @@
     "format:check": "prettier --check README.md .github/workflows/ci.yml .prettierrc.json eslint.config.js package.json server.js config/**/*.js dry/bootstrap/**/*.js dry/middlewares/cache/cache.middleware.js scripts/dev/**/*.js scripts/tests/**/*.js tests/**/*.js docs/01_GETTING_STARTED.md docs/03_ARCHITECTURE.md docs/04_TESTING_GUIDE.md docs/07_COMMANDS_REFERENCE.md docs/08_KERNEL_BOUNDARIES.md docs/09_PRODUCT_SCOPE.md",
     "test": "node scripts/tests/test-runner.js --suite integration",
     "test:all": "node scripts/tests/test-runner.js --suite all",
-    "test:unit": "jest tests/unit --passWithNoTests",
+    "test:unit": "jest tests/unit tests/Trivida --passWithNoTests",
+    "test:trivida": "jest tests/Trivida --passWithNoTests",
     "test:integration": "node scripts/tests/run-integration.js",
     "test:e2e": "node scripts/tests/test-runner.js --suite e2e",
     "test:smoke": "node scripts/tests/smoke-runner.js",
@@ -77,7 +78,10 @@
     "logs": "tail -f logs/info.log logs/error.log",
     "test:security": "node tests/security/trivida.security.check.js",
     "test:journeys": "node tests/integration/trivida.journeys.check.js",
-    "report:analytics": "node scripts/trivida/analytics-report.js"
+    "test:workspace-e2e": "node tests/integration/trivida.workspace.multitenant.check.js",
+    "report:analytics": "node scripts/trivida/analytics-report.js",
+    "analytics:purge": "node scripts/trivida/purge-analytics.js",
+    "test:retention": "node tests/integration/trivida.analytics-retention.check.js"
   },
   "nodemonConfig": {
     "watch": [

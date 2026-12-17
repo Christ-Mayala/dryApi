@@ -9,6 +9,7 @@
 const {
   resolvePlanPrice,
   validatePlanAmount,
+  isSessionOwnedBy,
   subscriptionDays,
   findDuplicatePayment,
   computePremiumUntil,
@@ -187,5 +188,49 @@ describe('buildIdempotentFilter', () => {
   test('ignore transactionId vide', () => {
     const f = buildIdempotentFilter('abc', { orderReference: 'DRY-1', transactionId: null });
     expect(f['paymentHistory.transactionId']).toBeUndefined();
+  });
+});
+
+describe('isSessionOwnedBy', () => {
+  test('accepte la session du propriétaire', () => {
+    expect(isSessionOwnedBy({ userId: 'u1' }, 'u1').ok).toBe(true);
+  });
+
+  test('accepte un ObjectId sérialisé en chaîne identique', () => {
+    expect(isSessionOwnedBy({ userId: 'abc123' }, 'abc123').ok).toBe(true);
+  });
+
+  test('refuse la session d\'un autre utilisateur', () => {
+    const r = isSessionOwnedBy({ userId: 'u2' }, 'u1');
+    expect(r.ok).toBe(false);
+    expect(r.reason).toBe('session_not_owned');
+  });
+
+  test('refuse quand userId demandeur est absent', () => {
+    expect(isSessionOwnedBy({ userId: 'u2' }, null).ok).toBe(false);
+  });
+
+  test('tolère une session historique sans userId (legacy)', () => {
+    const r = isSessionOwnedBy({}, 'u1');
+    expect(r.ok).toBe(true);
+    expect(r.legacy).toBe(true);
+  });
+});
+
+describe('validatePlanAmount — devise', () => {
+  test('accepte XAF (casse insensible)', () => {
+    expect(validatePlanAmount('premium', 'monthly', 2000, 'XAF').ok).toBe(true);
+    expect(validatePlanAmount('premium', 'monthly', 2000, 'xaf').ok).toBe(true);
+  });
+
+  test('refuse une devise différente du registre', () => {
+    const r = validatePlanAmount('premium', 'monthly', 2000, 'USD');
+    expect(r.ok).toBe(false);
+    expect(r.reason).toBe('currency_mismatch');
+    expect(r.expected).toBe('XAF');
+  });
+
+  test('devise absente = pas de contrôle (compatibilité)', () => {
+    expect(validatePlanAmount('premium', 'monthly', 2000).ok).toBe(true);
   });
 });

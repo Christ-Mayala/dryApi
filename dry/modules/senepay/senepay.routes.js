@@ -37,6 +37,7 @@ const getModel = require('../../core/factories/modelFactory');
 const {
   resolvePlanPrice,
   validatePlanAmount,
+  isSessionOwnedBy,
   subscriptionDays,
   findDuplicatePayment,
   computePremiumUntil,
@@ -106,7 +107,7 @@ const activateSubscription = async ({
   const resolved = resolvePlanPrice(plan, billingMode);
   if (!resolved) return { ok: false, reason: 'plan_not_purchasable' };
 
-  const verified = validatePlanAmount(resolved.plan, resolved.billingMode, amount);
+  const verified = validatePlanAmount(resolved.plan, resolved.billingMode, amount, currency);
   if (!verified.ok) {
     // En sandbox de développement, le provider peut ne pas renvoyer le montant.
     const sandboxAmountMissing = allowSandbox && verified.reason === 'amount_invalid';
@@ -191,12 +192,12 @@ router.post('/checkout/session', requireSenePayConfig, protect, async (req, res)
 
     // Prix et plan sont imposés par le serveur : le client ne peut ni choisir
     // un plan non vendable ni payer moins que le tarif du registre.
-    const priceCheck = validatePlanAmount(plan, billingMode, amount);
+    const priceCheck = validatePlanAmount(plan, billingMode, amount, currency);
     if (!priceCheck.ok) {
       return sendResponse(
         res,
         { reason: priceCheck.reason, expected: priceCheck.expected ?? null, got: priceCheck.got ?? null },
-        'Plan ou montant invalide',
+        'Plan, montant ou devise invalide',
         false,
         undefined,
         400
@@ -279,6 +280,11 @@ router.post('/checkout/:token/activate', requireSenePayConfig, protect, async (r
 
     if (shouldActivate && req.user?._id) {
       const sessionMeta    = result.raw?.metadata || {};
+      const ownership      = isSessionOwnedBy(sessionMeta, req.user._id);
+      if (!ownership.ok) {
+        logger(`[SenePay] Activate refusé : session non liée à userId=${req.user._id}`, 'warning');
+        return sendResponse(res, { reason: ownership.reason }, 'Session de paiement non autorisée', false, undefined, 403);
+      }
       const resolvedPlan   = sessionMeta.plan || plan;
       const resolvedMode   = sessionMeta.billingMode || billingMode;
       const amount         = result.raw?.amount ?? result.amount ?? 0;
@@ -371,12 +377,12 @@ router.post('/pay', requireSenePayConfig, protect, async (req, res) => {
     let chargedAmount = amount;
     let planMetadata = {};
     if (plan) {
-      const priceCheck = validatePlanAmount(plan, billingMode, amount);
+      const priceCheck = validatePlanAmount(plan, billingMode, amount, currency);
       if (!priceCheck.ok) {
         return sendResponse(
           res,
           { reason: priceCheck.reason, expected: priceCheck.expected ?? null, got: priceCheck.got ?? null },
-          'Plan ou montant invalide',
+          'Plan, montant ou devise invalide',
           false,
           undefined,
           400
@@ -458,6 +464,11 @@ router.post('/pay/:token/activate', requireSenePayConfig, protect, async (req, r
 
     if (shouldActivate && req.user?._id) {
       const meta           = result.raw?.metadata || {};
+      const ownership      = isSessionOwnedBy(meta, req.user._id);
+      if (!ownership.ok) {
+        logger(`[SenePay] Direct activate refusé : session non liée à userId=${req.user._id}`, 'warning');
+        return sendResponse(res, { reason: ownership.reason }, 'Session de paiement non autorisée', false, undefined, 403);
+      }
       const resolvedPlan   = meta.plan || plan;
       const resolvedMode   = meta.billingMode || billingMode;
       const amount         = result.amount ?? result.raw?.amount ?? 0;

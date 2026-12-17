@@ -40,10 +40,16 @@ const resolveUserFromToken = async (req, res, token) => {
 
         if (!req.user) return sendResponse(res, null, 'Utilisateur introuvable', false, undefined, 401);
         
-        // 🔥 NOUVEAU : Auto-expiration du mode Premium
-        if (req.user.isPremium && req.user.premiumUntil && req.user.premiumUntil < new Date()) {
+        // 🔥 Auto-expiration du mode Premium — ne JAMAIS écrire `premiumPlan = null`.
+        // Trivida normalise vers 'free' via sa source de vérité (A8).
+        if ((req.appName || 'Trivida') === 'Trivida') {
+            const { applyExpiration } = require('../../../dryApp/Trivida/features/auth/entitlements.registry');
+            if (applyExpiration(req.user) && typeof req.user.save === 'function') {
+                await req.user.save();
+            }
+        } else if (req.user.isPremium && req.user.premiumUntil && req.user.premiumUntil < new Date()) {
             req.user.isPremium = false;
-            req.user.premiumPlan = null;
+            if (req.user.premiumPlan !== undefined) req.user.premiumPlan = 'free';
             if (typeof req.user.save === 'function') {
                 await req.user.save();
             }

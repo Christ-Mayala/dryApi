@@ -102,6 +102,21 @@ const UserSchema = new mongoose.Schema({
         enum: ['active', 'inactive', 'deleted', 'banned'],
         default: 'active',
     },
+
+    // Verification email (Fayl) et reinitialisation de mot de passe Fayl
+    emailVerified: { type: Boolean, default: false },
+    emailVerificationToken: { type: String, select: false, default: null },
+    emailVerificationExpires: { type: Date, select: false, default: null },
+    faylResetCode: { type: String, select: false, default: null },
+    faylResetCodeExpires: { type: Date, select: false, default: null },
+    faylResetAttempts: { type: Number, select: false, default: 0 },
+
+    // Preferences Fayl (theme, langue, reglages par defaut des outils)
+    preferences: {
+        langue: { type: String, enum: ['fr'], default: 'fr' },
+        theme: { type: String, enum: ['clair', 'sombre', 'auto'], default: 'auto' },
+        reglagesDefaut: { type: mongoose.Schema.Types.Mixed, default: {} },
+    },
 }, {
     timestamps: true,
     versionKey: false,

@@ -7,6 +7,7 @@ const config = require('../../../../../config/database');
 const { httpError } = require('../../../../../dry/utils/http/httpError');
 const sanitizeUser = require('../../../../../dry/utils/auth/sanitizeUser');
 const { SCHEMA_MAP } = require('../../sync/controller/sync.controller');
+const { defaultPlanFields } = require('../entitlements.registry');
 
 // --- LOGIN (réutilise le kernel) ---
 exports.login = require('../../../../../dry/modules/user/auth.controller').login;
@@ -35,11 +36,9 @@ exports.register = asyncHandler(async (req, res) => {
     const userExists = await User.findOne({ email: payload.email });
     if (userExists) throw httpError('Cet email est déjà utilisé', 409);
 
-    // Pas de Premium automatique pour Trivida
-    // premiumPlan reste à null (valeur par défaut du kernel)
-    payload.isPremium = false;
-    payload.premiumPlan = null;
-    payload.premiumUntil = null;
+    // Pas de Premium automatique pour Trivida. On force explicitement le plan
+    // Free (jamais `null`) : `null` était une seconde source de vérité (A8).
+    Object.assign(payload, defaultPlanFields());
 
     const user = await User.create(payload);
     const token = signAccessToken(user._id);

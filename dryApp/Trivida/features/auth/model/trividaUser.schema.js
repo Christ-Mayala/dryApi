@@ -18,14 +18,25 @@ const TrividaUserSchema = new mongoose.Schema({
     // Premium & Licensing (pour la Phase 4)
     isPremium: { type: Boolean, default: false },
     premiumUntil: { type: Date },
-    premiumPlan: { type: String, enum: ['free', 'basic', 'premium'], default: 'free' },
+    premiumPlan: { type: String, enum: ['free', 'basic', 'premium', 'business'], default: 'free' },
     
     // Préférences Trivida
+    // Source de vérité pour la configuration du profil : sans ces champs, le
+    // pays, la devise et le budget mensuel restaient sur le téléphone et un
+    // nouvel appareil redemandait tout.
     preferences: {
         currency: { type: String, default: 'XAF' },
+        country: { type: String, default: null },
+        monthlyBudget: { type: Number, default: 0 },
         language: { type: String, default: 'fr' },
         notifications: { type: Boolean, default: true },
         theme: { type: String, enum: ['light', 'dark', 'auto'], default: 'auto' },
+    },
+
+    // Badges obtenus (fusionnés côté serveur, jamais écrasés)
+    badges: {
+        type: [{ _id: false, id: String, earnedAt: Number, lostAt: Number }],
+        default: [],
     },
     
     // Tokens & Sécurité
@@ -37,6 +48,10 @@ const TrividaUserSchema = new mongoose.Schema({
     // Remis à 0 chaque minuit via aiRequestsResetAt
     aiRequestsToday: { type: Number, default: 0 },
     aiRequestsResetAt: { type: Date, default: null },
+
+    // Bonus permanent de requêtes IA gagné via le parrainage (et autres défis)
+    // S'ajoute au quota de base GLOBAL_DAILY_LIMIT pour la journée en cours.
+    aiBonusRequests: { type: Number, default: 0 },
 
     // Profil Intel — compagnon de vie intelligent (Trivida Intel V1)
     intelProfile: {

@@ -2,6 +2,8 @@ const mongoose = require('mongoose');
 
 const InvoiceSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  // Workspace collaboratif Business (Phase 6). Absent = donnée personnelle (mode solo).
+  workspaceId: { type: mongoose.Schema.Types.ObjectId, index: true },
   deviceId: { type: String },
   localId: { type: Number },
   invoiceNumber: { type: String, required: true },

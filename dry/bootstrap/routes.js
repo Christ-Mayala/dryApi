@@ -230,6 +230,10 @@ const registerApplicationRoutes = async (app) => {
   const trividaReferralRoutes = require('../../dryApp/Trivida/features/referral/route/referral.routes');
   app.use('/api/v1/trivida/referral', injectTrivida, trividaReferralRoutes);
 
+  // Routes Workspace collaboratif Trivida (offre Business)
+  const trividaWorkspaceRoutes = require('../../dryApp/Trivida/features/workspace/route/workspace.routes');
+  app.use('/api/v1/trivida/workspace', injectTrivida, trividaWorkspaceRoutes);
+
   // Manifeste de mise à jour Trivida (public — consulté au démarrage de l'app).
   // Voir dryApp/Trivida/features/appUpdate/route/appUpdate.routes.js et manifest.json.
   const trividaAppUpdateRoutes = require('../../dryApp/Trivida/features/appUpdate/route/appUpdate.routes');

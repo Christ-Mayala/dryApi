@@ -160,7 +160,7 @@ async function main() {
       assert.equal(res.statusCode, 200);
       assert.equal(user.role, 'user');
       assert.equal(user.isPremium, false);
-      assert.equal(user.premiumPlan, null);
+      assert.equal(user.premiumPlan, 'free');
       assert.equal(user.premiumUntil, null);
       assert.equal(user.aiBonusRequests, 0);
       assert.equal(user.refreshTokens.length, 1);
@@ -315,8 +315,8 @@ async function main() {
       assert.ok(new Date(created.createdAt).getFullYear() > 2000);
     });
 
-    // 9 — Quota IA concurrent
-    await check('quota IA : 5 acceptées sur 12 requêtes simultanées', async () => {
+    // 9 — Quota IA concurrent (Free = 3 requêtes/jour selon décision phase 6)
+    await check('quota IA : 3 acceptées sur 12 requêtes simultanées', async () => {
       const user = await createUser();
       process.env.FREELLM_API_KEY = 'test-key';
       const realFetch = global.fetch;
@@ -339,11 +339,11 @@ async function main() {
           })
         );
 
-        assert.equal(codes.filter((c) => c === 200).length, 5);
-        assert.equal(codes.filter((c) => c === 429).length, 7);
+        assert.equal(codes.filter((c) => c === 200).length, 3);
+        assert.equal(codes.filter((c) => c === 429).length, 9);
         const after = await User().findById(user._id);
-        assert.equal(after.aiRequestsToday, 5);
-        assert.equal(calls, 5, 'des appels FreeLLM ont eu lieu au-delà du quota');
+        assert.equal(after.aiRequestsToday, 3);
+        assert.equal(calls, 3, 'des appels FreeLLM ont eu lieu au-delà du quota');
       } finally {
         global.fetch = realFetch;
         delete process.env.FREELLM_API_KEY;
@@ -597,7 +597,7 @@ async function main() {
 
     // 20 — Conflit multi-appareils : même localId, contenus différents
     await check('sync multi-appareils : même localId, deux contenus → aucun écrasement', async () => {
-      const user = await createUser();
+      const user = await createUser({ premiumPlan: 'premium', premiumUntil: new Date(Date.now() + 86400000) });
 
       await syncController.push(
         buildReq({

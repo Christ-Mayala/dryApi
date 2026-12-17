@@ -446,7 +446,15 @@ class SenePayProvider extends BaseProvider {
       .createHmac('sha256', this.webhookSecret)
       .update(body)
       .digest('hex');
-    return signature === expected;
+    // Comparaison à temps constant pour éviter une attaque par timing.
+    try {
+      const got = Buffer.from(String(signature), 'utf8');
+      const want = Buffer.from(expected, 'utf8');
+      if (got.length !== want.length) return false;
+      return crypto.timingSafeEqual(got, want);
+    } catch {
+      return false;
+    }
   }
 }
 

@@ -1,6 +1,19 @@
 const asyncHandler = require('express-async-handler');
 const sendResponse = require('../../../../../dry/utils/http/response');
 const crypto = require('crypto');
+const { hasMinPlan, getEffectivePlan } = require('../../auth/entitlements.registry');
+const { resolveDeviceAccess } = require('../../auth/device.service');
+const WorkspaceSchema = require('../../workspace/model/workspace.schema');
+const {
+    canUseCollaboration,
+    resolvePushOwnership,
+    buildTenantFilter,
+} = require('../../workspace/workspace.service');
+
+const BUSINESS_ENTITIES = new Set([
+    'customer', 'activity', 'invoice', 'activity_recette',
+    'stock', 'product_catalog', 'business_profile',
+]);
 
 // Chargement des schémas Trivida
 const TransactionSchema     = require('../../transaction/model/transaction.schema');
@@ -45,6 +58,79 @@ function getModelForEntity(req, entity) {
         return null;
     }
 }
+
+// ─── Contexte multi-tenant ────────────────────────────────────────────────────
+// Charge TOUS les workspaces de l'utilisateur (propriétaire ou membre), quel que
+// soit leur nombre (appartenance multiple), ainsi que le plan effectif de chaque
+// propriétaire. Sans workspace → comportement solo strictement inchangé. Toute
+// erreur de chargement retombe en solo plutôt que de casser la synchronisation.
+//
+// Retour :
+//   - workspaces      : tous les workspaces de l'utilisateur ;
+//   - workspaceIds     : ids des workspaces *collaboratifs* (propriétaire Business)
+//                        → scope de pull/stats (union) ;
+//   - workspace        : workspace principal pour l'attribution des écritures
+//                        (priorité au workspace collaboratif possédé) ;
+//   - ownerPlan        : plan effectif du propriétaire du workspace principal.
+async function resolveSyncTenant(req) {
+    const userId = req.user._id;
+    const base = { workspace: null, workspaces: [], ownerPlan: getEffectivePlan(req.user), workspaceIds: [] };
+
+    try {
+        const Workspace = req.getModel('TrividaWorkspace', WorkspaceSchema);
+
+        const workspaces = await Workspace.find({
+            $or: [{ ownerId: userId }, { 'members.userId': userId }],
+        }).lean();
+
+        if (!workspaces || workspaces.length === 0) return base;
+
+        const User = req.getModel('User');
+        const planCache = new Map();
+        const planForOwner = async (ownerId) => {
+            if (ownerId == null) return 'free';
+            const key = String(ownerId);
+            if (planCache.has(key)) return planCache.get(key);
+            const owner = await User.findById(ownerId).lean();
+            const plan = owner ? getEffectivePlan(owner) : 'free';
+            planCache.set(key, plan);
+            return plan;
+        };
+
+        const idOf = (ws) => (ws._id != null ? ws._id : ws.id);
+
+        const collaborativeWorkspaceIds = [];
+        const ownerPlans = new Map();
+        for (const ws of workspaces) {
+            const plan = await planForOwner(ws.ownerId);
+            ownerPlans.set(String(idOf(ws)), plan);
+            if (canUseCollaboration(plan)) collaborativeWorkspaceIds.push(idOf(ws));
+        }
+
+        const collaborative = workspaces.filter((ws) => canUseCollaboration(ownerPlans.get(String(idOf(ws)))));
+
+        // Workspace principal pour le push : priorité au workspace collaboratif
+        // possédé par l'utilisateur, sinon le premier collaboratif, sinon le
+        // premier workspace possédé, sinon le tout premier.
+        const primary =
+            collaborative.find((ws) => String(ws.ownerId) === String(userId)) ||
+            collaborative[0] ||
+            workspaces.find((ws) => String(ws.ownerId) === String(userId)) ||
+            workspaces[0];
+
+        return {
+            workspace: primary,
+            workspaces,
+            ownerPlan: ownerPlans.get(String(idOf(primary))) || getEffectivePlan(req.user),
+            workspaceIds: collaborativeWorkspaceIds,
+        };
+    } catch (error) {
+        console.warn('[Sync] Contexte workspace indisponible:', error.message);
+        return base;
+    }
+}
+
+exports.resolveSyncTenant = resolveSyncTenant;
 
 // ─── Push helpers ─────────────────────────────────────────────────────────────
 
@@ -157,7 +243,7 @@ async function allocateUniqueLocalId(Model, userId, original, deviceId) {
 // deux live factures ne partagent pas le même `invoiceNumber` — sinon
 // l'INSERT OR REPLACE côté client (SQLite UNIQUE) échouerait en pull.
 
-async function nextFreeInvoiceNumber(req, Model, userId, baseNumber, excludeId, takenNumbers) {
+async function nextFreeInvoiceNumber(req, Model, scopeUserId, baseNumber, excludeId, takenNumbers) {
     if (baseNumber === undefined || baseNumber === null) return baseNumber;
     const str = String(baseNumber);
     let candidate = str;
@@ -167,7 +253,7 @@ async function nextFreeInvoiceNumber(req, Model, userId, baseNumber, excludeId, 
         const inMemoryTaken = takenNumbers && takenNumbers.has(candidate);
         if (!inMemoryTaken) {
             const taken = await Model.findOne({
-                userId,
+                userId: scopeUserId,
                 invoiceNumber: candidate,
                 ...(excludeId ? { _id: { $ne: excludeId } } : {}),
             }).select('_id').lean();
@@ -192,6 +278,59 @@ exports.push = asyncHandler(async (req, res) => {
         throw new Error('Le champ operations est requis et doit être un tableau');
     }
 
+    // Contexte multi-tenant (workspace Business) ou solo par défaut.
+    // La collaboration est active dès qu'au moins un workspace de l'utilisateur
+    // est collaboratif (appartenance multiple possible).
+    const tenant = await resolveSyncTenant(req);
+    const workspaceCollaboration = tenant.workspaceIds.length > 0;
+
+    // Limite d'appareils (Mission 5 / A7) : Free 1, Premium/Business 3.
+    // On évalue chaque appareil distinct du lot avant toute écriture ; un
+    // appareil inconnu au-delà de la limite bloque le push (403) plutôt que
+    // d'écrire partiellement. Le premier appareil est enregistré de façon
+    // atomique (garde `$expr` pour éviter une course multi-requêtes).
+    const batchDeviceIds = [
+        ...new Set(
+            operations
+                .map((op) => (op && op.payload ? op.payload.deviceId : null))
+                .filter((id) => id != null && String(id).trim() !== '')
+                .map((id) => String(id).trim())
+        ),
+    ];
+    if (batchDeviceIds.length > 0) {
+        const UserModel = req.getModel('User');
+        for (const deviceId of batchDeviceIds) {
+            const access = resolveDeviceAccess(req.user, deviceId);
+            if (!access.ok) {
+                return sendResponse(
+                    res,
+                    { reason: access.reason, plan: access.plan, limit: access.limit },
+                    "Limite d'appareils atteinte pour ce plan",
+                    false,
+                    undefined,
+                    403
+                );
+            }
+            if (access.register) {
+                await UserModel.updateOne(
+                    {
+                        _id: userId,
+                        deviceIds: { $ne: deviceId },
+                        $expr: {
+                            $lt: [
+                                { $size: { $ifNull: ['$deviceIds', []] } },
+                                access.limit,
+                            ],
+                        },
+                    },
+                    { $addToSet: { deviceIds: deviceId } }
+                );
+                if (!Array.isArray(req.user.deviceIds)) req.user.deviceIds = [];
+                req.user.deviceIds.push(deviceId);
+            }
+        }
+    }
+
     console.log(`📥 [Sync Push] ${operations.length} op(s) de l'utilisateur ${userId}`);
 
     const results = [];
@@ -202,6 +341,16 @@ exports.push = asyncHandler(async (req, res) => {
         try {
             const { entity, localId: rawLocalId, operation, payload } = op;
             const localId = normalizeLocalId(rawLocalId);
+
+            const isBusiness = BUSINESS_ENTITIES.has(entity);
+
+            // Enforcement backend : les entités Business nécessitent un plan
+            // Premium/Business, OU l'accès à un workspace Business actif
+            // (la collaboration est payée par le propriétaire).
+            if (isBusiness && !hasMinPlan(req.user, 'premium') && !workspaceCollaboration) {
+                errors.push({ entity, localId, error: 'Fonctionnalité Business réservée à un abonnement Premium ou Business', code: 'PLAN_REQUIRED' });
+                continue;
+            }
             if (localId === null) {
                 errors.push({ entity, localId: rawLocalId, error: 'localId invalide ou manquant' });
                 continue;
@@ -214,15 +363,35 @@ exports.push = asyncHandler(async (req, res) => {
                 continue;
             }
 
+            // Portée des données :
+            // - entités Business → propriétaire du workspace + workspaceId (partagé) ;
+            // - entités personnelles → toujours privées à l'utilisateur (mode solo).
+            // Si le workspace n'est plus collaboratif (plan expiré), on retombe en
+            // solo pour ne jamais bloquer la synchronisation.
+            let scopeUserId = userId;
+            let workspaceId = null;
+            if (isBusiness) {
+                const ownership = resolvePushOwnership({
+                    userId,
+                    workspace: tenant.workspace,
+                    ownerPlan: tenant.ownerPlan,
+                });
+                if (ownership.ok) {
+                    scopeUserId = ownership.ownerId;
+                    workspaceId = ownership.workspaceId;
+                }
+            }
+
             // Liste noire des champs serveur : un payload client ne doit jamais
-            // pouvoir écraser _id, userId, les timestamps ou la version du document.
-            const { _id, userId: _ignoredUserId, createdAt, updatedAt, __v, ...safePayload } = payload || {};
-            const dataWithUser = { ...safePayload, userId, localId, deviceId };
+            // pouvoir écraser _id, userId, workspaceId, les timestamps ou la version.
+            const { _id, userId: _ignoredUserId, workspaceId: _ignoredWorkspaceId, createdAt, updatedAt, __v, ...safePayload } = payload || {};
+            const dataWithUser = { ...safePayload, userId: scopeUserId, localId, deviceId };
+            if (workspaceId != null) dataWithUser.workspaceId = workspaceId;
             const variants = idVariants(localId);
 
             // ── INSERT ──────────────────────────────────────────────────────
             if (operation === 'INSERT') {
-                const candidates = await findCandidates(Model, userId, variants);
+                const candidates = await findCandidates(Model, scopeUserId, variants);
                 const sameRecord = candidates.find(d => contentEquals(d, dataWithUser));
 
                 if (sameRecord) {
@@ -239,7 +408,7 @@ exports.push = asyncHandler(async (req, res) => {
                     if (entity === 'invoice' && dataWithUser.invoiceNumber) {
                         await Model.updateOne(
                             { _id: updated._id },
-                            { $set: { invoiceNumber: await nextFreeInvoiceNumber(req, Model, userId, dataWithUser.invoiceNumber, updated._id) } }
+                            { $set: { invoiceNumber: await nextFreeInvoiceNumber(req, Model, scopeUserId, dataWithUser.invoiceNumber, updated._id) } }
                         );
                     }
 
@@ -253,9 +422,9 @@ exports.push = asyncHandler(async (req, res) => {
                     // ║    pour que les futurs UPDATE/DELETE retrouvent bien   ║
                     // ║    le bon document via ce localId.                   ║
                     // ╚═══════════════════════════════════════════════════════╝
-                    const newLocalId = await allocateUniqueLocalId(Model, userId, localId, deviceId);
+                    const newLocalId = await allocateUniqueLocalId(Model, scopeUserId, localId, deviceId);
                     const created = await Model.findOneAndUpdate(
-                        { localId: newLocalId, userId, deviceId },
+                        { localId: newLocalId, userId: scopeUserId, deviceId },
                         { $set: { ...dataWithUser, localId: newLocalId },
                           $addToSet: { aliases: String(localId) } },
                         { returnDocument: 'after', upsert: true }
@@ -268,14 +437,14 @@ exports.push = asyncHandler(async (req, res) => {
                     if (entity === 'invoice' && dataWithUser.invoiceNumber) {
                         await Model.updateOne(
                             { _id: created._id },
-                            { $set: { invoiceNumber: await nextFreeInvoiceNumber(req, Model, userId, dataWithUser.invoiceNumber, created._id) } }
+                            { $set: { invoiceNumber: await nextFreeInvoiceNumber(req, Model, scopeUserId, dataWithUser.invoiceNumber, created._id) } }
                         );
                     }
 
                 } else {
                     // Nouveau document → insert upsert classique
                     const created = await Model.findOneAndUpdate(
-                        { localId: variants[0] ?? localId, userId, deviceId },
+                        { localId: variants[0] ?? localId, userId: scopeUserId, deviceId },
                         { $set: dataWithUser },
                         { returnDocument: 'after', upsert: true }
                     );
@@ -284,7 +453,7 @@ exports.push = asyncHandler(async (req, res) => {
                     if (entity === 'invoice' && dataWithUser.invoiceNumber) {
                         await Model.updateOne(
                             { _id: created._id },
-                            { $set: { invoiceNumber: await nextFreeInvoiceNumber(req, Model, userId, dataWithUser.invoiceNumber, created._id) } }
+                            { $set: { invoiceNumber: await nextFreeInvoiceNumber(req, Model, scopeUserId, dataWithUser.invoiceNumber, created._id) } }
                         );
                     }
                 }
@@ -292,8 +461,8 @@ exports.push = asyncHandler(async (req, res) => {
             // ── UPDATE ─────────────────────────────────────────────────────
             } else if (operation === 'UPDATE') {
                 const query = payload.serverId
-                    ? { _id: payload.serverId, userId }
-                    : { userId, $or: [{ localId: { $in: variants } }, { aliases: { $in: variants } }] };
+                    ? { _id: payload.serverId, userId: scopeUserId }
+                    : { userId: scopeUserId, $or: [{ localId: { $in: variants } }, { aliases: { $in: variants } }] };
 
                 let existing;
                 if (payload.serverId) {
@@ -323,7 +492,7 @@ exports.push = asyncHandler(async (req, res) => {
                     // ici : `candidates` est vide, donc ni `sameRecord` ni la
                     // collision inter-appareils ne peuvent s'appliquer.
                     const created = await Model.findOneAndUpdate(
-                        { localId: variants[0] ?? localId, userId, deviceId },
+                        { localId: variants[0] ?? localId, userId: scopeUserId, deviceId },
                         { $set: dataWithUser },
                         { returnDocument: 'after', upsert: true }
                     );
@@ -341,15 +510,15 @@ exports.push = asyncHandler(async (req, res) => {
                 if (entity === 'invoice' && dataWithUser.invoiceNumber) {
                     await Model.updateOne(
                         { _id: updated._id },
-                        { $set: { invoiceNumber: await nextFreeInvoiceNumber(req, Model, userId, dataWithUser.invoiceNumber, updated._id) } }
+                        { $set: { invoiceNumber: await nextFreeInvoiceNumber(req, Model, scopeUserId, dataWithUser.invoiceNumber, updated._id) } }
                     );
                 }
 
             // ── DELETE ─────────────────────────────────────────────────────
             } else if (operation === 'DELETE') {
                 const query = payload.serverId
-                    ? { _id: payload.serverId, userId }
-                    : { userId, $or: [{ localId: { $in: variants } }, { aliases: { $in: variants } }] };
+                    ? { _id: payload.serverId, userId: scopeUserId }
+                    : { userId: scopeUserId, $or: [{ localId: { $in: variants } }, { aliases: { $in: variants } }] };
 
                 let existing;
                 if (payload.serverId) {
@@ -425,23 +594,27 @@ exports.pull = asyncHandler(async (req, res) => {
 
     const isIncremental = Boolean(sinceDate || cursor);
 
+    // Contexte multi-tenant : les membres d'un ou plusieurs workspaces Business
+    // reçoivent aussi les entités Business partagées (plans des propriétaires
+    // vérifiés par workspace). Le scope est l'union de tous les espaces actifs.
+    const tenant = await resolveSyncTenant(req);
+    const workspaceCollaboration = tenant.workspaceIds.length > 0;
+    const scopedWorkspaceIds = tenant.workspaceIds;
+
     for (const [entity, { modelName, schema }] of Object.entries(SCHEMA_MAP)) {
         try {
+            if (BUSINESS_ENTITIES.has(entity) && !hasMinPlan(req.user, 'premium') && !workspaceCollaboration) {
+                meta.entities[entity] = { total: 0, returned: 0, skipped: 'plan_required' };
+                continue;
+            }
             const Model = req.getModel(modelName, schema);
 
-            let baseQuery = { userId };
-            if (!isIncremental) {
-                baseQuery.deleted = { $ne: true };
-            } else {
-                baseQuery = {
-                    userId,
-                    $or: [
-                        { updatedAt: { $gte: sinceDate || cursor } },
-                        { createdAt: { $gte: sinceDate || cursor } },
-                        { deletedAt: { $gte: sinceDate || cursor } },
-                    ],
-                };
-            }
+            const baseQuery = buildTenantFilter({
+                userId,
+                workspaceIds: scopedWorkspaceIds,
+                incremental: isIncremental,
+                since: sinceDate || cursor,
+            });
 
             const totalForEntity = await Model.countDocuments(baseQuery);
             meta.total += totalForEntity;
@@ -481,7 +654,7 @@ exports.pull = asyncHandler(async (req, res) => {
                 if (seenInvoiceNumbers && data.invoiceNumber !== null && data.invoiceNumber !== undefined) {
                     let number = String(data.invoiceNumber);
                     if (seenInvoiceNumbers.has(number)) {
-                        number = await nextFreeInvoiceNumber(req, Model, userId, number, doc._id, seenInvoiceNumbers);
+                        number = await nextFreeInvoiceNumber(req, Model, doc.userId, number, doc._id, seenInvoiceNumbers);
                         // Persister au mieux-effort (best effort)
                         if (number !== String(data.invoiceNumber)) {
                             await Model.updateOne(
@@ -516,10 +689,21 @@ exports.stats = asyncHandler(async (req, res) => {
     const userId = req.user._id;
     const stat   = {};
 
+    // Les stats suivent la même portée que le pull (solo ou workspaces Business).
+    const tenant = await resolveSyncTenant(req);
+    const workspaceCollaboration = tenant.workspaceIds.length > 0;
+    const scopedWorkspaceIds = tenant.workspaceIds;
+
     for (const [entity, { modelName, schema }] of Object.entries(SCHEMA_MAP)) {
         try {
+            // Entité Business hors plan et hors workspace → 0 (jamais exposée).
+            if (BUSINESS_ENTITIES.has(entity) && !hasMinPlan(req.user, 'premium') && !workspaceCollaboration) {
+                stat[entity] = 0;
+                continue;
+            }
             const Model = req.getModel(modelName, schema);
-            stat[entity] = await Model.countDocuments({ userId });
+            const filter = buildTenantFilter({ userId, workspaceIds: scopedWorkspaceIds });
+            stat[entity] = await Model.countDocuments(filter);
         } catch (e) {
             stat[entity] = 0;
         }

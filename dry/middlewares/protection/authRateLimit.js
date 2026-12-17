@@ -1,23 +1,13 @@
-const rateLimit = require('express-rate-limit');
-const { ipKeyGenerator } = require('express-rate-limit');
-const config = require('../../../config/database');
+const { createRateLimiter } = require('./distributedRateLimiter');
 
-// Limiteur specifique pour les routes d'authentification (login/register).
-// En production, on durcit encore plus pour limiter le brute-force.
-const isProd = config.NODE_ENV === 'production';
+const isProd = (process.env.NODE_ENV || '').toLowerCase() === 'production';
 
-const authLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: isProd ? 5 : 15, // plus strict en prod
-    standardHeaders: true,
-    legacyHeaders: false,
-    keyGenerator: (req) => {
-        const ip = req.ip || req.connection?.remoteAddress || req.socket?.remoteAddress || 'unknown-ip';
-        return ipKeyGenerator(ip);
-    },
+const authLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: isProd ? 5 : 15,
     message: {
         success: false,
-        message: 'Trop de tentatives de connexion, veuillez reessayer plus tard.',
+        message: 'Trop de tentatives de connexion, veuillez réessayer plus tard.',
     },
 });
 
