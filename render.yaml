@@ -17,7 +17,5 @@ services:
         value: https://spirit-kes.netlify.app,https://scim-alvine.netlify.app,https://la-street.netlify.app,https://medias-dl.netlify.app,https://freellmapi.netlify.app,https://trivida.netlify.app,https://nova-workspace.mayalachristgottlieb-cc9.workers.dev,https://novaworkspace.pages.dev,https://mon-fayl.netlify.app
       - key: CORS_ORIGINS
         value: https://spirit-kes.netlify.app,https://scim.netlify.app,https://la-street.netlify.app,https://medias-dl.netlify.app,https://freellmapi.netlify.app,https://trivida.netlify.app,https://nova-workspace.mayalachristgottlieb-cc9.workers.dev,https://novaworkspace.pages.dev,https://mon-fayl.netlify.app
-      - key: FAYL_FRONTEND_URL
-        value: https://mon-fayl.netlify.app
       - key: YTDLP_BIN
         value: yt-dlp

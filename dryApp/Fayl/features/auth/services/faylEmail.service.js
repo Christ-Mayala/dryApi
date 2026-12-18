@@ -12,7 +12,15 @@ const resolveFrontUrl = (incoming) => {
   // Domaine fourni par la requête (Origin/Referer du front qui appelle l'API).
   const origin = String(incoming || '').trim();
   if (origin && /^https?:\/\//i.test(origin)) return origin.replace(/\/$/, '');
-  const list = String(process.env.FRONTEND_URL || '')
+  // Sources possibles : ALLOWED_ORIGINS / CORS_ORIGINS / FRONTEND_URL (aucune n'est obligatoire).
+  const sources = [
+    process.env.ALLOWED_ORIGINS,
+    process.env.CORS_ORIGINS,
+    process.env.FRONTEND_URL,
+  ];
+  const list = sources
+    .map((v) => String(v || ''))
+    .join(',')
     .split(',')
     .map((v) => v.trim())
     .filter(Boolean);
