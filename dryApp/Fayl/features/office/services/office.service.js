@@ -40,6 +40,8 @@ const findSoffice = () => {
     '/usr/bin/libreoffice',
     '/usr/lib/libreoffice/program/soffice',
     '/usr/lib/libreoffice/program/soffice.bin',
+    '/opt/libreoffice/program/soffice',
+    '/opt/libreoffice7.6/program/soffice',
   ].filter(Boolean);
   return candidates;
 };
