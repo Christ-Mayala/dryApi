@@ -38,6 +38,8 @@ const findSoffice = () => {
     'C:/Program Files (x86)/LibreOffice/program/soffice.exe',
     '/usr/bin/soffice',
     '/usr/bin/libreoffice',
+    '/usr/lib/libreoffice/program/soffice',
+    '/usr/lib/libreoffice/program/soffice.bin',
   ].filter(Boolean);
   return candidates;
 };
