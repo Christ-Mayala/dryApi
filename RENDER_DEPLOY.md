@@ -30,10 +30,11 @@ La conversion Office -> PDF se fait maintenant dans le navigateur.
 - Ouvrir `https://dryapi.onrender.com/api/v1/fayl/etat` (ou le chemin etat
   correspondant).
 - La reponse doit contenir :
-  `"capacites": { "officeVersPdf": true, "pdfVersWord": true }`
-- Sur `https://mon-fayl.netlify.app`, la page "Documents Office" ne doit plus
-  afficher le message "La conversion vers PDF sera disponible apres
-  l'installation de LibreOffice".
+  `"capacites": { "officeVersPdf": false, "pdfVersWord": true }`
+  (Office -> PDF se fait maintenant dans le navigateur, donc le serveur
+  ne convertit plus Office -> PDF ; seul PDF -> Word reste cote serveur).
+- Sur `https://mon-fayl.netlify.app`, la page "Documents Office" propose la
+  conversion Office -> PDF dans le navigateur (aucun message LibreOffice).
 
 ## Notes
 - La detection est mise en cache au premier appel. Apres un redemarrage,
