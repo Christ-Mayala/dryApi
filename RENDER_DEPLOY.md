@@ -1,7 +1,7 @@
-# Deploiement Render de l'API DRY (Fayl + LibreOffice)
+# Deploiement Render de l'API DRY (Fayl)
 
-Ce guide explique comment deployer l'API avec LibreOffice installe,
-pour que la conversion Office -> PDF et PDF -> Word fonctionne en ligne.
+Ce guide explique comment deployer l'API pour la conversion PDF -> Word.
+La conversion Office -> PDF se fait maintenant dans le navigateur.
 
 ## Fichiers concernes
 - `Dockerfile.render` : image Docker basee sur `node:20-bookworm-slim`

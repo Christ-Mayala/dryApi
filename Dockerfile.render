@@ -5,11 +5,8 @@
 
 FROM node:20-bookworm-slim
 
-# Installer LibreOffice, polices utiles, Python et outils
+# Installer Python et outils (pdf2docx pour PDF -> Word)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      libreoffice \
-      fonts-dejavu \
-      fonts-liberation \
       python3 \
       python3-pip \
       ca-certificates \
