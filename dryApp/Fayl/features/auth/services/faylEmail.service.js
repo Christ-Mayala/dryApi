@@ -6,14 +6,17 @@ const logger = require('../../../../../dry/utils/logging/logger');
  * Priorite : FAYL_FRONTEND_URL, puis premier domaine non-localhost de FRONTEND_URL,
  * puis http://localhost:5173.
  */
-const resolveFrontUrl = () => {
+const resolveFrontUrl = (incoming) => {
   const direct = String(process.env.FAYL_FRONTEND_URL || '').trim();
   if (direct) return direct.replace(/\/$/, '');
+  // Domaine fourni par la requête (Origin/Referer du front qui appelle l'API).
+  const origin = String(incoming || '').trim();
+  if (origin && /^https?:\/\//i.test(origin)) return origin.replace(/\/$/, '');
   const list = String(process.env.FRONTEND_URL || '')
     .split(',')
     .map((v) => v.trim())
     .filter(Boolean);
-  const fayl = list.find((url) => /fayl/i.test(url));
+  const fayl = list.find((url) => /fayl|mon-fayl/i.test(url));
   if (fayl) return fayl.replace(/\/$/, '');
   const remote = list.find((url) => !/localhost|127\.0\.0\.1/i.test(url));
   if (remote) return remote.replace(/\/$/, '');
@@ -34,8 +37,8 @@ const renderFaylTemplate = (file, vars) => {
 };
 
 /** Envoie l'email de verification d'adresse (lien vers /verifier-email). */
-const sendVerificationEmail = async ({ email, name, token }) => {
-  const appUrl = resolveFrontUrl();
+const sendVerificationEmail = async ({ email, name, token, origin }) => {
+  const appUrl = resolveFrontUrl(origin);
   const lien = `${appUrl}/verifier-email?token=${encodeURIComponent(token)}`;
   const html = renderFaylTemplate('fayl-verification.html', {
     NAME: escapeHtml(name || ''),
@@ -54,8 +57,8 @@ const sendVerificationEmail = async ({ email, name, token }) => {
 };
 
 /** Envoie l'email de reinitialisation de mot de passe (code a 6 chiffres + lien). */
-const sendPasswordResetEmail = async ({ email, name, code }) => {
-  const appUrl = resolveFrontUrl();
+const sendPasswordResetEmail = async ({ email, name, code, origin }) => {
+  const appUrl = resolveFrontUrl(origin);
   const lien = `${appUrl}/reinitialiser-mot-de-passe?email=${encodeURIComponent(email)}&code=${encodeURIComponent(code)}`;
   const html = renderFaylTemplate('fayl-password-reset.html', {
     NAME: escapeHtml(name || ''),
@@ -75,9 +78,9 @@ const sendPasswordResetEmail = async ({ email, name, code }) => {
 };
 
 /** Email de confirmation apres changement de mot de passe (non bloquant). */
-const sendPasswordChangedEmail = async ({ email, name }) => {
+const sendPasswordChangedEmail = async ({ email, name, origin }) => {
   try {
-    const appUrl = resolveFrontUrl();
+    const appUrl = resolveFrontUrl(origin);
     const html = renderFaylTemplate('fayl-password-changed.html', {
       NAME: escapeHtml(name || ''),
       APP_URL: appUrl,

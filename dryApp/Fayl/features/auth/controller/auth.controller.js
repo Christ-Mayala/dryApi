@@ -22,9 +22,9 @@ const issueTokens = async (User, user) => {
   return { token, refreshToken };
 };
 
-const envoyerVerification = async (user, token) => {
+const envoyerVerification = async (user, token, origin) => {
   try {
-    await faylEmail.sendVerificationEmail({ email: user.email, name: user.name, token });
+    await faylEmail.sendVerificationEmail({ email: user.email, name: user.name, token, origin });
     return true;
   } catch (error) {
     logger(`Fayl: email de verification non envoye a ${user.email}: ${error.message}`, 'error');
@@ -57,7 +57,7 @@ exports.register = asyncHandler(async (req, res) => {
     emailVerificationExpires: new Date(Date.now() + VERIF_TTL_MS),
   });
 
-  const emailEnvoye = await envoyerVerification(user, token);
+  const emailEnvoye = await envoyerVerification(user, token, req.get('origin') || req.headers.origin);
   const userData = sanitizeUser(user);
   sendResponse(
     res,
@@ -143,7 +143,7 @@ exports.renvoyerVerification = asyncHandler(async (req, res) => {
         },
       }
     );
-    await envoyerVerification(user, token);
+    await envoyerVerification(user, token, req.get('origin') || req.headers.origin);
   }
   sendResponse(res, { email }, 'Si ce compte existe et n’est pas encore verifie, un nouvel email vient d’etre envoye.');
 });
@@ -167,7 +167,7 @@ exports.motDePasseOublie = asyncHandler(async (req, res) => {
       }
     );
     try {
-      await faylEmail.sendPasswordResetEmail({ email: user.email, name: user.name, code });
+      await faylEmail.sendPasswordResetEmail({ email: user.email, name: user.name, code, origin: req.get('origin') || req.headers.origin });
     } catch (error) {
       logger(`Fayl: email de reinitialisation non envoye a ${user.email}: ${error.message}`, 'error');
     }
@@ -207,7 +207,7 @@ exports.reinitialiserMotDePasse = asyncHandler(async (req, res) => {
   user.refreshTokens = [];
   await user.save();
 
-  await faylEmail.sendPasswordChangedEmail({ email: user.email, name: user.name });
+  await faylEmail.sendPasswordChangedEmail({ email: user.email, name: user.name, origin: req.get('origin') || req.headers.origin });
   sendResponse(res, { email: user.email }, 'Mot de passe modifie. Tu peux te connecter.');
 });
 
