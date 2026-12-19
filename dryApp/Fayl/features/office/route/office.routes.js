@@ -42,6 +42,19 @@ router.post(
 
     const nom = String(req.file.originalname || 'document');
     const ext = (nom.match(/\.[a-z0-9]+$/i) || [''])[0].toLowerCase();
+
+    // Verification du vrai type MIME via les octets magiques (pas seulement l'extension).
+    const buf = req.file.buffer;
+    const estZip = buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+    const estPdf = buf.length >= 4 && buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46; // %PDF
+    const estOle = buf.length >= 8 && buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0;
+    if (cible === 'pdf') {
+      if (['.docx', '.xlsx', '.pptx'].includes(ext) && !estZip) throw httpError('Le fichier ne correspond pas au format annonce (signature invalide).', 400);
+      if (ext === '.xls' && !estOle) throw httpError('Le fichier ne correspond pas au format announce (signature invalide).', 400);
+    } else {
+      if (!estPdf) throw httpError('Le fichier envoye doit etre un vrai PDF.', 400);
+    }
+
     const identifiantHistorique = `FYL-${crypto.randomBytes(3).toString('hex').toUpperCase()}${path.extname(nom).toLowerCase()}`;
     const tailleAvant = req.file.size;
     const outil = cible === 'pdf' ? 'office-vers-pdf' : 'pdf-vers-word';
