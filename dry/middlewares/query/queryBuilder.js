@@ -25,7 +25,7 @@ const MAX_SEARCH_LENGTH = 200;
 
 // Opérateurs Mongo permettant l'exécution de code ou d'expressions arbitraires :
 // ils sont refusés dans le filtre `?json=` fourni par le client.
-const OPERATEURS_INTERDITS = new Set(['$where', '$expr', '$function', '$accumulator', '$jsonSchema']);
+const OPERATEURS_INTERDITS = new Set(['$where', '$expr', '$function', '$accumulator', '$jsonSchema', '$lookup', '$graphLookup', '$facet', '$unionWith', '$merge', '$out', '$regex', '$options']);
 
 function contientOperateurInterdit(valeur) {
   if (Array.isArray(valeur)) return valeur.some(contientOperateurInterdit);

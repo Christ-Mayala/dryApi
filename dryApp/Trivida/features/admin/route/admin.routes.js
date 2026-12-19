@@ -56,8 +56,10 @@ router.post('/login', adminLogin);
 // Utilisation temporaire uniquement pour la première initialisation du tenant Trivida.
 // Ne jamais déployer en production avec le secret hardcodé TRIVIDA_SEED_2026.
 // À la place, définir SEED_ADMIN_SECRET dans le .env du tenant.
-const SEED_ADMIN_SECRET = process.env.SEED_ADMIN_SECRET || 'TRIVIDA_SEED_2026';
+const SEED_ADMIN_SECRET = process.env.SEED_ADMIN_SECRET;
+if (!SEED_ADMIN_SECRET) { console.warn('SEED_ADMIN_SECRET non défini : endpoint seed-admins désactivé'); }
 router.post('/seed-admins', protect, requireSuperAdmin(true), (req, res, next) => {
+    if (!SEED_ADMIN_SECRET) return res.status(503).json({ success: false, message: 'SEED_ADMIN_SECRET non configure' });
     const { secret } = req.body;
     if (!secret || secret !== SEED_ADMIN_SECRET) {
         return res.status(403).json({ success: false, message: 'Secret invalide ou manquant' });

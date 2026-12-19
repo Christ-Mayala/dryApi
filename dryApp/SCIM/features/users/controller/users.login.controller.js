@@ -1,6 +1,6 @@
 const asyncHandler = require('express-async-handler');
 const sendResponse = require('../../../../../dry/utils/http/response');
-const { signAccessToken, signRefreshToken, hashToken } = require('../../../../../dry/utils/auth/jwt');
+const { signAccessToken, signRefreshToken, hashToken } = require('../../../../../dry/utils/auth/jwt.util');
 const { refreshCookieOptions, accessTokenCookieOptions } = require('../../../../../dry/utils/http/cookies');
 
 module.exports = asyncHandler(async (req, res) => {

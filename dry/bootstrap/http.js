@@ -64,8 +64,11 @@ const buildCorsOriginHandler = (allowedOrigins) => (origin, callback) => {
   // envoie toujours son vrai Origin, donc l'accepter ne crée pas de faille.
   // Les vraies protections restent actives : cookie SameSite=Lax, mot de
   // passe système, JWT.
-  if (!origin || origin === 'null') {
+  if (!origin) {
     return callback(null, true);
+  }
+  if (origin === 'null') {
+    return callback(new Error('Origin null non autorise'), false);
   }
 
   // En production, pas de raccourci localhost : seules les origines exactement

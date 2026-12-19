@@ -3,6 +3,7 @@ const router = express.Router();
 const crypto = require('crypto');
 const path = require('path');
 const multer = require('multer');
+const rateLimit = require('express-rate-limit');
 const asyncHandler = require('express-async-handler');
 const { protect } = require('../../../../../dry/middlewares/protection/auth.middleware');
 const sendResponse = require('../../../../../dry/utils/http/response');
@@ -11,6 +12,7 @@ const ActionSchema = require('../../actions/model/action.schema');
 const officeService = require('../services/office.service');
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024, files: 1 } });
+const officeLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false });
 
 const EXT_OFFICE = ['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.ods', '.odp'];
 
@@ -33,6 +35,7 @@ const journaliser = async (req, data) => {
 
 router.post(
   '/convertir',
+  officeLimiter,
   protect,
   uploader,
   asyncHandler(async (req, res) => {

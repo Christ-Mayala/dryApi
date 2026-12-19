@@ -75,7 +75,12 @@ exports.register = asyncHandler(async (req, res) => {
         });
     }
 
-    const payload = { ...req.body };
+    // Liste blanche : seuls les champs d'inscription attendus sont acceptes.
+    const allowed = ['name', 'nom', 'email', 'password', 'telephone'];
+    const payload = {};
+    for (const key of allowed) {
+        if (req.body && req.body[key] !== undefined) payload[key] = req.body[key];
+    }
 
     if (!payload.name && payload.nom) {
         payload.name = payload.nom;
@@ -87,13 +92,11 @@ exports.register = asyncHandler(async (req, res) => {
     const userExists = await User.findOne({ email: payload.email });
     if (userExists) throw httpError('Cet email est déjà utilisé', 409);
 
-    // Auto-assign subtype: les 'professional' sont automatiquement prestataires
-    if (payload.role === 'professional' || payload.role === 'prestataire') {
-        payload.subtype = 'prestataire';
-    }
+    // Role et statut imposes par le serveur.
+    payload.role = 'user';
+    payload.status = 'active';
 
-    // ⭐ OFFRE DE LANCEMENT: 7 jours Premium gratuits pour tous les nouveaux comptes
-    // On force le mode Premium pour 7 jours à l'inscription
+    // Offre de lancement : 7 jours Premium pour tous les nouveaux comptes.
     payload.isPremium = true;
     payload.premiumPlan = 'starter';
     payload.premiumUntil = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);

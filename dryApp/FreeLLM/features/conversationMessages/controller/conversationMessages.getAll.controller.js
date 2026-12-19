@@ -4,10 +4,7 @@ const ConversationMessagesSchema = require('../model/conversationMessages.schema
 
 module.exports = asyncHandler(async (req, res) => {
   const Model = req.getModel('ConversationMessages', ConversationMessagesSchema);
-  const filter = { ...req.queryBuilder?.filter, deletedAt: null };
-  if (req.query.conversationId) {
-    filter.conversationId = req.query.conversationId;
-  }
-  const items = await Model.find(filter).sort({ createdAt: 1 });
+  const ownerFilter = req.user && req.user.role !== 'admin' ? { userId: req.user.id } : {};
+  const items = await Model.find({ ...req.queryBuilder?.filter, deletedAt: null, ...ownerFilter }).sort({ createdAt: -1 });
   return sendResponse(res, items, 'ConversationMessages liste');
 });

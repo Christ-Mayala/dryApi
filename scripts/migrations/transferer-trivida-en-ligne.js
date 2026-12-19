@@ -59,7 +59,7 @@ const URI_LOCALE = option('local-uri', process.env.MONGO_URI || 'mongodb://127.0
 const URI_EN_LIGNE = option(
   'online-uri',
   process.env.ONLINE_MONGO_URI ||
-    'mongodb+srv://cerver-gold-dry:CmhhHeUa8DJB8x1n@dryglobal.nygs81u.mongodb.net/',
+    process.env.MONGO_URI,
 );
 const BASE_LOCALE = option('local-db', process.env.NOVA_DB_NAME || 'NovaDB');
 const BASE_EN_LIGNE = option('online-db', process.env.NOVA_DB_NAME || 'NovaDB');

@@ -8,7 +8,15 @@ const controller = require('../controller/books.controller');
 
 const router = express.Router();
 const staff = [protect, authorize('admin', 'librarian')];
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 80 * 1024 * 1024 } });
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => {
+    const ok = file.mimetype === 'application/pdf' || file.mimetype.startsWith('image/');
+    if (!ok) return cb(new Error('Type de fichier non autorise'));
+    cb(null, true);
+  },
+});
 
 router.get('/', optionalAuth, asyncHandler(controller.list));
 router.get('/admin', ...staff, asyncHandler(controller.adminList));

@@ -9,5 +9,9 @@ module.exports = asyncHandler(async (req, res) => {
     res.status(404);
     throw new Error('ApiKeys non trouve');
   }
+  if (req.user && req.user.role !== 'admin' && String(item.userId) !== String(req.user.id)) {
+    res.status(404);
+    throw new Error('ApiKeys non trouve');
+  }
   return sendResponse(res, item, 'ApiKeys recupere');
 });

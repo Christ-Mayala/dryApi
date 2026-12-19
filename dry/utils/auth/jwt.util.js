@@ -12,7 +12,7 @@ const signRefreshToken = (id) => {
   // même seconde produisaient exactement le même JWT : la rotation ne pouvait
   // alors pas révoquer l'ancien token (rejeu possible) puisque son hash restait
   // identique à celui du nouveau.
-  return jwt.sign({ id, type: 'refresh', jti: crypto.randomUUID() }, secret, { expiresIn: '30d' });
+  return jwt.sign({ id, type: 'refresh', jti: crypto.randomUUID() }, secret, { expiresIn: config.JWT_REFRESH_EXPIRE || '7d' });
 };
 
 const hashToken = (token) => {

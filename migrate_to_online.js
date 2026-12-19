@@ -1,13 +1,14 @@
 // Migration script: migrate user mayalachristgottlieb@gmail.com to admin in online Nova tenant
 // Run: cd D:\Alvine\dryApi && node migrate_to_online.js
-// Assurez-vous que .env a: MONGO_URI=mongodb+srv://cerver-gold-dry:CmhhHeUa8DJB8x1n@dryglobal.nygs81u.mongodb.net
+// Assurez-vous que .env a MONGO_URI
 
 require('dotenv').config();
 const getModel = require('./dry/core/factories/modelFactory');
 const mongoose = require('mongoose');
 
 // URI en ligne depuis .env ou fournie
-const ONLINE_URI = process.env.MONGO_URI || 'mongodb+srv://cerver-gold-dry:CmhhHeUa8DJB8x1n@dryglobal.nygs81u.mongodb.net';
+const ONLINE_URI = process.env.MONGO_URI;
+if (!ONLINE_URI) { console.error('MONGO_URI manquant'); process.exit(1); }
 
 // Connect online
 mongoose.connect(ONLINE_URI)

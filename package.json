@@ -77,6 +77,7 @@
     "health": "curl http://localhost:5000/health/ready",
     "logs": "tail -f logs/info.log logs/error.log",
     "test:security": "node tests/security/trivida.security.check.js",
+    "test:isolation": "node tests/security/multitenant.isolation.check.js",
     "test:journeys": "node tests/integration/trivida.journeys.check.js",
     "test:workspace-e2e": "node tests/integration/trivida.workspace.multitenant.check.js",
     "report:analytics": "node scripts/trivida/analytics-report.js",

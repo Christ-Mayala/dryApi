@@ -1,7 +1,9 @@
 const mongoose = require('mongoose');
 
 // Connect directly to online MongoDB
-mongoose.connect('mongodb+srv://cerver-gold-dry:CmhhHeUa8DJB8x1n@dryglobal.nygs81u.mongodb.net')
+const MONGO_URI = process.env.MONGO_URI;
+if (!MONGO_URI) { console.error('MONGO_URI manquant'); process.exit(1); }
+mongoose.connect(MONGO_URI)
   .then(() => {
     console.log('Connecté à la base en ligne');
     

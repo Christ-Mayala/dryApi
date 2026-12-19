@@ -1,6 +1,6 @@
 const asyncHandler = require('express-async-handler');
 const sendResponse = require('../../../../../dry/utils/http/response');
-const { signAccessToken, signRefreshToken, hashToken } = require('../../../../../dry/utils/auth/jwt');
+const { signAccessToken, signRefreshToken, hashToken } = require('../../../../../dry/utils/auth/jwt.util');
 const { refreshCookieOptions, accessTokenCookieOptions } = require('../../../../../dry/utils/http/cookies');
 const { isValidContactPhone, normalizePhoneE164 } = require('../../reservation/controller/reservation.support.util');
 const { generateApiKey } = require('../../../../../dry/services/auth/apiKey.service');
@@ -23,7 +23,7 @@ module.exports = asyncHandler(async (req, res) => {
         email,
         telephone,
         password,
-        role: req.body?.role,
+        role: 'user',
     };
 
     if (!payload.name || !payload.email || !payload.password || !telephoneRaw) {

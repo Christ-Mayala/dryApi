@@ -23,9 +23,9 @@ const setupModel = (req, res, next) => {
 
 const dynamicQB = async (req, res, next) => await queryBuilder(req.targetModel)(req, res, next);
 
-router.get('/', setupModel, validateQuery.pagination, cache(300), dynamicQB, getAll);
+router.get('/', protect, setupModel, validateQuery.pagination, dynamicQB, getAll);
 
-router.get('/:id', validateId, cache(600), getById);
+router.get('/:id', protect, validateId, getById);
 
 router.post(
   '/',

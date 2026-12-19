@@ -4,8 +4,9 @@ const ConversationMessagesSchema = require('../model/conversationMessages.schema
 
 module.exports = asyncHandler(async (req, res) => {
   const Model = req.getModel('ConversationMessages', ConversationMessagesSchema);
-  const item = await Model.findByIdAndUpdate(
-    req.params.id,
+  const ownerFilter = req.user && req.user.role !== 'admin' ? { userId: req.user.id } : {};
+  const item = await Model.findOneAndUpdate(
+    { _id: req.params.id, ...ownerFilter },
     { ...req.body, updatedBy: req.user?.id },
     { new: true }
   );

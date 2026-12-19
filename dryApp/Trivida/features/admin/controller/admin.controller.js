@@ -1730,7 +1730,8 @@ exports.seedAdmins = asyncHandler(async (req, res) => {
     // Le routeur injecte déjà req.body.secret == config.seedAdminSecret,
     // mais on re-vérifie pour rester robuste si le routeur est monté ailleurs.
     const { secret } = req.body || {};
-    const configuredSecret = config.seedAdminSecret || 'TRIVIDA_SEED_2026';
+    const configuredSecret = config.seedAdminSecret;
+    if (!configuredSecret) throw httpError('SEED_ADMIN_SECRET non configuré', 503);
     if (!secret || secret !== configuredSecret) {
         throw httpError('Secret invalide ou manquant', 403);
     }
@@ -1757,7 +1758,7 @@ exports.seedAdmins = asyncHandler(async (req, res) => {
         {
             name: 'Super Admin Trivida',
             email: 'superadmin@trivida.app',
-            password: 'Trivida@2026',
+            password: process.env.SEED_ADMIN_PASSWORD || 'Trivida@2026',
             telephone: '+242060000000',
             desiredRole: 'superadmin',
         },

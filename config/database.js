@@ -51,7 +51,7 @@ const buildBaseConfig = () => ({
     testFallback: 'test_refresh_secret_key_that_is_long_enough_for_ci',
   }),
   JWT_SECRET_PREVIOUS: readSetting('JWT_SECRET_PREVIOUS'),
-  JWT_EXPIRE: readSetting('JWT_EXPIRE', { fallback: '7d', testFallback: '1h' }),
+  JWT_EXPIRE: readSetting('JWT_EXPIRE', { fallback: '1h', testFallback: '1h' }),
   SESSION_SECRET: readSetting('SESSION_SECRET', {
     testFallback: 'test_session_secret_that_is_long_enough_for_ci',
   }),
@@ -314,7 +314,7 @@ const finalConfig = {
     // skipAuthenticated est actif (ex: refresh, password-reset/verify)
     refreshMultiplier: parsePositiveInt(env === 'production' ? '10' : '20', 20),
     passwordVerifyMultiplier: parsePositiveInt(env === 'production' ? '5' : '15', 15),
-    seedAdminSecret: process.env.SEED_ADMIN_SECRET || 'TRIVIDA_SEED_2026',
+    seedAdminSecret: process.env.SEED_ADMIN_SECRET,
     message: { success: false, message: 'Trop de requetes, veuillez reessayer plus tard.' },
   },
   REFERRAL: {

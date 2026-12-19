@@ -1,6 +1,6 @@
 const asyncHandler = require('express-async-handler');
 const sendResponse = require('../../../../../dry/utils/http/response');
-const { signAccessToken, signRefreshToken, verifyToken, hashToken } = require('../../../../../dry/utils/auth/jwt');
+const { signAccessToken, signRefreshToken, verifyRefreshToken, hashToken } = require('../../../../../dry/utils/auth/jwt.util');
 const { refreshCookieOptions, accessTokenCookieOptions } = require('../../../../../dry/utils/http/cookies');
 
 module.exports = asyncHandler(async (req, res) => {
@@ -11,7 +11,7 @@ module.exports = asyncHandler(async (req, res) => {
 
     let decoded;
     try {
-        decoded = verifyToken(rt);
+        decoded = verifyRefreshToken(rt);
     } catch (_) {
         return sendResponse(res, null, 'Token expiré ou invalide.', false);
     }

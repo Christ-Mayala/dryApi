@@ -1,6 +1,6 @@
 const asyncHandler = require('express-async-handler');
 const sendResponse = require('../../../../../dry/utils/http/response');
-const { verifyToken, hashToken } = require('../../../../../dry/utils/auth/jwt');
+const { verifyRefreshToken: verifyToken, hashToken } = require('../../../../../dry/utils/auth/jwt.util');
 const config = require('../../../../../config/database');
 
 module.exports = asyncHandler(async (req, res) => {

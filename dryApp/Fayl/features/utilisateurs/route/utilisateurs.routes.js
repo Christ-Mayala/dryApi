@@ -40,8 +40,17 @@ router.patch(
         if (!LANGUES.includes(prefs.langue)) throw httpError('Langue invalide', 400);
         updates['preferences.langue'] = prefs.langue;
       }
-      if (prefs.reglagesDefaut && typeof prefs.reglagesDefaut === 'object') {
-        updates['preferences.reglagesDefaut'] = prefs.reglagesDefaut;
+      if (prefs.reglagesDefaut && typeof prefs.reglagesDefaut === 'object' && !Array.isArray(prefs.reglagesDefaut)) {
+        const safe = {};
+        let count = 0;
+        for (const [key, value] of Object.entries(prefs.reglagesDefaut)) {
+          if (!/^[a-zA-Z0-9_]{1,40}$/.test(key)) continue;
+          if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean' && value !== null) continue;
+          if (count >= 20) break;
+          safe[key] = value;
+          count += 1;
+        }
+        updates['preferences.reglagesDefaut'] = safe;
       }
     }
 
