@@ -65,8 +65,7 @@ router.post(
         if (!EXT_OFFICE.includes(ext)) throw httpError('Format Office non pris en charge', 400);
         result = await officeService.officeVersPdf({ buffer: req.file.buffer, nomFichier: nom });
       } else {
-        if (ext !== '.pdf') throw httpError('Le fichier envoye doit etre un PDF', 400);
-        result = await officeService.pdfVersWord({ buffer: req.file.buffer, nomFichier: nom, ocr: req.body?.ocr === 'true' || req.body?.ocr === true });
+        throw httpError('La conversion PDF vers Word se fait maintenant dans le navigateur.', 410);
       }
 
       await journaliser(req, {

@@ -23,7 +23,7 @@ router.get('/', (req, res) => {
       },
       capacites: {
         officeVersPdf: capabilities.officeVersPdf,
-        pdfVersWord: capabilities.pdfVersWord,
+        pdfVersWord: false,
       },
     },
     'API Fayl operationnelle'
