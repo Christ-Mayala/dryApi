@@ -11,6 +11,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       python3-pip \
       ca-certificates \
       wget \
+      libgl1 \
+      libglib2.0-0 \
+      fonts-dejavu-core \
+      fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
 # Installer pdf2docx et yt-dlp

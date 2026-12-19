@@ -123,7 +123,10 @@ const officeVersPdf = async ({ buffer, nomFichier }) => {
 /**
  * Convertit un PDF en Word (.docx) via pdf2docx si installe.
  */
-const pdfVersWord = async ({ buffer, nomFichier }) => {
+const pdfVersWord = async ({ buffer, nomFichier, ocr = false }) => {
+  // OCR pour PDF scannes : a implementer (tesseract) si disponible.
+  // En attendant, si ocr=true, on tente la conversion normale ; si le PDF est
+  // scanne, pdf2docx produira un document vide et l'utilisateur sera prevenu.
   const caps = detectCapabilities();
   if (!caps.pdfVersWord) {
     const err = new Error("La conversion PDF vers Word n'est pas disponible sur ce serveur (pdf2docx manquant).");

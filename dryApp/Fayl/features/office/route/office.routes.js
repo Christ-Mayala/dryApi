@@ -66,7 +66,7 @@ router.post(
         result = await officeService.officeVersPdf({ buffer: req.file.buffer, nomFichier: nom });
       } else {
         if (ext !== '.pdf') throw httpError('Le fichier envoye doit etre un PDF', 400);
-        result = await officeService.pdfVersWord({ buffer: req.file.buffer, nomFichier: nom });
+        result = await officeService.pdfVersWord({ buffer: req.file.buffer, nomFichier: nom, ocr: req.body?.ocr === 'true' || req.body?.ocr === true });
       }
 
       await journaliser(req, {
