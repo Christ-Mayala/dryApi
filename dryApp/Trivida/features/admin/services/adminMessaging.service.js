@@ -8,7 +8,77 @@
  * Utilisé pour relancer les abonnés, envoyer des notifications, etc.
  */
 const axios = require('axios');
+const crypto = require('crypto');
 const emailService = require('../../../../../dry/services/auth/email.service');
+const config = require('../../../../../config/database');
+
+// ── Désinscription (anti-spam) ───────────────────────────────────────────────
+// Chaque email de relance contient un lien de désinscription signé (HMAC) et
+// les en-têtes List-Unsubscribe / List-Unsubscribe-Post (désinscription en un
+// clic demandée par Gmail et Outlook pour les expéditeurs en volume).
+
+function unsubscribeSecret() {
+    return String(config.JWT_SECRET || process.env.JWT_SECRET || 'trivida-unsubscribe-dev-secret');
+}
+
+function signUnsubscribeToken(userId) {
+    const payload = Buffer.from(JSON.stringify({ u: String(userId), t: Date.now() })).toString('base64url');
+    const sig = crypto.createHmac('sha256', unsubscribeSecret()).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+}
+
+function verifyUnsubscribeToken(token) {
+    if (typeof token !== 'string' || !token.includes('.')) return null;
+    const [payload, sig] = token.split('.');
+    if (!payload || !sig) return null;
+    const expected = crypto.createHmac('sha256', unsubscribeSecret()).update(payload).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    try {
+        const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+        return data && data.u ? { userId: String(data.u), issuedAt: Number(data.t) || 0 } : null;
+    } catch (_) {
+        return null;
+    }
+}
+
+function unsubscribeBaseUrl() {
+    const raw = process.env.API_PUBLIC_URL || process.env.BACKEND_URL || process.env.PUBLIC_API_URL || 'https://dryapi.onrender.com';
+    return String(raw).replace(/\/$/, '');
+}
+
+function buildUnsubscribeUrl(userId) {
+    return `${unsubscribeBaseUrl()}/api/v1/trivida/messaging/unsubscribe?token=${encodeURIComponent(signUnsubscribeToken(userId))}`;
+}
+
+/**
+ * Détecte les éléments qui font classer un email en spam par Gmail/Outlook.
+ * C'est un avertissement, pas un blocage : l'admin voit la liste avant/après envoi.
+ * @returns {string[]} liste de conseils (vide si le message est propre)
+ */
+function analyzeSpamRisk(subject, body) {
+    const warnings = [];
+    const s = String(subject || '');
+    const b = String(body || '');
+    const both = `${s}\n${b}`;
+
+    const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+    if (emojiRe.test(s)) warnings.push('Sujet : retirez les emojis (facteur spam).');
+    if (emojiRe.test(b)) warnings.push('Message : limitez les emojis (2 maximum).');
+    if (/!{2,}/.test(s) || /!{2,}/.test(b)) warnings.push('Évitez « !! » dans le sujet et le message.');
+    if (/\p{L}\p{L}/u.test(s) && s === s.toUpperCase()) warnings.push('Sujet : évitez les MAJUSCULES.');
+    const capsWords = s.match(/\b[A-ZÉÀÙÂÊÎÔÛÇ]{4,}\b/g) || [];
+    if (capsWords.length) warnings.push('Sujet : évitez les mots en MAJUSCULES.');
+    if (s.length > 65) warnings.push('Sujet : plus de 65 caractères, il sera coupé sur mobile.');
+    const risky = ['gratuit', '100%', 'garanti', 'offre spéciale', 'cliquez ici', 'urgent', 'gagnez', 'promo', 'felicitations', 'félicitations'];
+    const lower = both.toLowerCase();
+    const found = risky.filter(w => lower.includes(w));
+    if (found.length) warnings.push(`Mots à risque spam : ${found.join(', ')}.`);
+    if ((b.match(/https?:\/\//g) || []).length > 2) warnings.push('Plus de 2 liens : un seul lien suffit (la boutique).');
+    if (lower.includes('cher client') || lower.includes('chers clients')) warnings.push('Évitez « Cher client » : utilisez « Bonjour {name} ».');
+    return warnings;
+}
 
 /**
  * Envoyer un email via le service email existant (Brevo/SMTP)
@@ -16,18 +86,24 @@ const emailService = require('../../../../../dry/services/auth/email.service');
  * @param {string} params.to - Adresse email du destinataire
  * @param {string} params.subject - Sujet
  * @param {string} params.html - Contenu HTML
+ * @param {string} [params.text] - Version texte brut (recommandée : moins de spam)
+ * @param {Object} [params.headers] - En-têtes additionnels (List-Unsubscribe, etc.)
  * @returns {Promise<Object>} Résultat de l'envoi
  */
-async function sendEmail({ to, subject, html }) {
+async function sendEmail({ to, subject, html, text, headers }) {
     try {
         await emailService.sendGenericEmail({
             email: to,
             subject,
             html,
+            text,
+            headers,
+            throwOnError: true,
         });
         return { success: true, channel: 'email', to };
     } catch (error) {
         console.error('[Messaging] Erreur envoi email:', error.message);
+        // Le service email renvoie false sans lever d'erreur si throwOnError est absent.
         return { success: false, channel: 'email', to, error: error.message };
     }
 }
@@ -178,6 +254,39 @@ async function sendSMS({ to, message, smsConfig }) {
     return { success: true, channel: 'sms', to, simulated: true };
 }
 
+// Templates propres (sans emoji, sans mots a risque spam). Source de verite
+// pour l'admin; le front peut aussi les afficher en local.
+const MESSAGE_TEMPLATES = {
+    relance_inactive: { category: 'relance', subject: 'Nous ne vous avons pas vu recemment', body: 'Bonjour {name},\n\nIl y a un moment que nous ne vous avons pas vu sur Trivida. Vos donnees sont toujours synchronisees et pretes.\n\nReconnectez-vous pour ne rien manquer de vos finances.\n\nA bientot,\nL\'equipe Trivida' },
+    relance_no_sync: { category: 'relance', subject: 'Vos donnees ne sont pas a jour', body: 'Bonjour {name},\n\nNous avons remarque que vos donnees n\'ont pas ete synchronisees depuis un moment. Connectez-vous pour garder vos finances a jour.\n\nVotre sante financiere compte pour nous.' },
+    relance_churn: { category: 'relance', subject: 'Votre abonnement expire bientot', body: 'Bonjour {name},\n\nVotre plan {plan} arrive a echeance le {expiry}. Renouvelez pour continuer a profiter de toutes les fonctionnalites.\n\nNe perdez pas vos donnees et votre historique.' },
+    relance_no_transaction: { category: 'relance', subject: 'Commencez a suivre vos finances', body: 'Bonjour {name},\n\nVous avez telecharge Trivida mais vous n\'avez pas encore enregistre de transaction.\n\nC\'est simple :\n1. Ouvrez l\'app\n2. Appuyez sur Ajouter\n3. Enregistrez votre premiere recette ou depense\n\nVos finances meritent d\'etre suivies.' },
+    relance_reengage: { category: 'relance', subject: 'Revenez sur Trivida', body: 'Bonjour {name},\n\nIl y a un moment que Trivida ne vous a pas vu. Vos donnees sont toujours la, synchronisees et pretes.\n\nRevenez pour :\n- Suivre vos depenses du jour\n- Voir votre sante financiere\n- Atteindre vos objectifs d\'epargne\n\nA bientot,\nL\'equipe Trivida' },
+    relance_streak: { category: 'relance', subject: 'Votre serie de connexion', body: 'Bonjour {name},\n\nVous risquez de perdre votre serie de connexion.\n\nOuvrez Trivida maintenant pour la maintenir active. Chaque jour compte dans votre parcours financier.\n\nNe lachez pas.' },
+    relance_inactive_long: { category: 'relance', subject: 'Vos finances vous attendent', body: 'Bonjour {name},\n\nVos comptes n\'ont pas bouge depuis longtemps. Reconnectez-vous pour garder le controle de votre budget.\n\nL\'equipe Trivida' },
+    promo_upgrade: { category: 'promotion', subject: 'Decouvrez les avantages Premium', body: 'Bonjour {name},\n\nDecouvrez tout le potentiel de Trivida avec le plan Premium :\n- Transactions illimitees\n- Assistant IA financier\n- Rapports avances\n- Sans publicite\n\nActivez Premium depuis l\'app.' },
+    promo_intel: { category: 'promotion', subject: 'Decouvrez Trivida Intel Finance', body: 'Bonjour {name},\n\nDecouvrez notre assistant IA qui analyse vos habitudes financieres et vous donne des conseils personnalises pour atteindre vos objectifs.\n\nEssayez-le maintenant dans l\'app.' },
+    promo_referral: { category: 'promotion', subject: 'Parrainez vos proches', body: 'Bonjour {name},\n\nInvitez vos amis a rejoindre Trivida et recevez des avantages pour chaque parrainage reussi.\n\nPartagez votre lien depuis l\'app.' },
+    info_maintenance: { category: 'info', subject: 'Maintenance planifiee', body: 'Bonjour {name},\n\nUne maintenance est prevue le [DATE]. L\'app sera temporairement indisponible pendant environ [DUREE].\n\nVos donnees sont sauvegardees. Merci de votre comprehension.' },
+    info_update: { category: 'info', subject: 'Mise a jour disponible', body: 'Bonjour {name},\n\nUne nouvelle version de Trivida est disponible sur le Play Store.\n\nNouvelles fonctionnalites et corrections de bugs.\n\nMettez a jour pour profiter des dernieres ameliorations.' },
+    info_new_feature: { category: 'info', subject: 'Nouvelle fonctionnalite disponible', body: 'Bonjour {name},\n\nUne nouvelle fonctionnalite est disponible dans Trivida. Mettez a jour l\'app pour en profiter.\n\nL\'equipe Trivida' },
+    info_tips: { category: 'info', subject: 'Conseil pour vos finances', body: 'Bonjour {name},\n\nPetit conseil du jour : enregistrez vos depenses chaque jour pour garder le controle de votre budget.\n\nL\'equipe Trivida' },
+    update_available: { category: 'update', subject: 'Nouvelle version de Trivida disponible', body: 'Bonjour {name},\n\nLa version {version} de Trivida est disponible. Elle apporte des corrections et des ameliorations.\n\nPour en profiter, installez la mise a jour depuis le Play Store :\n{updateUrl}\n\nMerci de votre confiance,\nL\'equipe Trivida' },
+    update_reminder: { category: 'update', subject: 'Pensez a mettre a jour Trivida', body: 'Bonjour {name},\n\nVotre version de Trivida n\'est pas a jour. La version {version} est disponible sur le Play Store.\n\nMettez a jour ici :\n{updateUrl}\n\nL\'equipe Trivida' },
+    update_final: { category: 'update', subject: 'Dernier rappel : mise a jour de Trivida', body: 'Bonjour {name},\n\nLa version {version} de Trivida est disponible depuis plusieurs jours. Les anciennes versions ne recoivent plus les corrections.\n\nInstallez la mise a jour depuis le Play Store :\n{updateUrl}\n\nL\'equipe Trivida' },
+    update_security: { category: 'update', subject: 'Mise a jour de securite disponible', body: 'Bonjour {name},\n\nUne mise a jour de securite est disponible. Installez la version {version} depuis le Play Store pour proteger vos donnees.\n\n{updateUrl}\n\nL\'equipe Trivida' },
+    update_bugfix: { category: 'update', subject: 'Corrections disponibles pour Trivida', body: 'Bonjour {name},\n\nDes corrections sont disponibles dans la version {version}. Mettez a jour depuis le Play Store.\n\n{updateUrl}\n\nL\'equipe Trivida' },
+    welcome_new: { category: 'info', subject: 'Bienvenue sur Trivida', body: 'Bonjour {name},\n\nBienvenue sur Trivida. Votre compte est pret. Commencez a gerer vos finances des maintenant.\n\nL\'equipe Trivida' },
+    welcome_tips: { category: 'info', subject: 'Premiers pas sur Trivida', body: 'Bonjour {name},\n\nVoici quelques conseils pour bien demarrer :\n- Enregistrez vos premieres transactions\n- Definissez un budget mensuel\n- Suivez vos objectifs d\'epargne\n\nL\'equipe Trivida' },
+    tip_budget: { category: 'info', subject: 'Gerez votre budget mensuel', body: 'Bonjour {name},\n\nDefinissez un budget mensuel dans Trivida pour garder le controle de vos depenses.\n\nL\'equipe Trivida' },
+    tip_savings: { category: 'info', subject: 'Epargnez regulierement', body: 'Bonjour {name},\n\nFixez un objectif d\'epargne dans Trivida et suivez vos progres chaque mois.\n\nL\'equipe Trivida' },
+    tip_debt: { category: 'info', subject: 'Gerez vos dettes efficacement', body: 'Bonjour {name},\n\nSuivez vos dettes dans Trivida pour ne rien oublier et planifier vos remboursements.\n\nL\'equipe Trivida' },
+};
+
+function getMessageTemplates() {
+    return MESSAGE_TEMPLATES;
+}
+
 /**
  * Envoyer un message en lot (email +/ou WhatsApp +/ou SMS)
  * @param {Object} params
@@ -256,4 +365,16 @@ async function sendBulkMessage({ users, subject, message, channel, whatsappConfi
     return results;
 }
 
-module.exports = { sendEmail, sendWhatsApp, sendSMS, renderTemplate, sendBulkMessage };
+module.exports = {
+    sendEmail,
+    sendWhatsApp,
+    sendSMS,
+    renderTemplate,
+    sendBulkMessage,
+    analyzeSpamRisk,
+    signUnsubscribeToken,
+    verifyUnsubscribeToken,
+    buildUnsubscribeUrl,
+    getMessageTemplates,
+    MESSAGE_TEMPLATES,
+};

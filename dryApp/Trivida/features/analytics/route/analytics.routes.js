@@ -16,12 +16,14 @@ const {
 
 const { protect } = require('../../../../../dry/middlewares/protection/auth.middleware');
 const { withAudit } = require('../../../../../dry/middlewares/audit');
+const requireSuperAdmin = require('../../admin/middleware/requireSuperAdmin');
 
-// Routes authentifiées
+// L'app mobile envoie ses événements (authentifié).
 router.post('/events', protect, withAudit('ANALYTICS_TRACK'), trackEvents);
-router.get('/funnel', protect, withAudit('ANALYTICS_FUNNEL'), getFunnel);
-router.get('/retention', protect, withAudit('ANALYTICS_RETENTION'), getRetention);
-router.get('/events', protect, withAudit('ANALYTICS_EVENTS'), getEvents);
-router.get('/business', protect, withAudit('ANALYTICS_BUSINESS'), getBusinessMetrics);
+// Agrégats inter-utilisateurs : réservés au panel admin (rôles admin).
+router.get('/funnel', protect, requireSuperAdmin(), withAudit('ANALYTICS_FUNNEL'), getFunnel);
+router.get('/retention', protect, requireSuperAdmin(), withAudit('ANALYTICS_RETENTION'), getRetention);
+router.get('/events', protect, requireSuperAdmin(), withAudit('ANALYTICS_EVENTS'), getEvents);
+router.get('/business', protect, requireSuperAdmin(), withAudit('ANALYTICS_BUSINESS'), getBusinessMetrics);
 
 module.exports = router;

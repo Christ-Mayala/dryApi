@@ -20,6 +20,10 @@ const AdminSettingsSchema = new mongoose.Schema({
     
     // ── Quotas IA ────────────────────────────────────────────────────────
     aiQuotaPerDay: { type: Number, default: 5, min: 1, max: 100 },
+
+    // ── Feature flags (activés/désactivés par plan) ──────────────────────
+    // Exemple : { ocr: { free: true, premium: true, business: true, global: false } }
+    featureFlags: { type: mongoose.Schema.Types.Mixed, default: {} },
     
     // ── Seuils d'alerte ─────────────────────────────────────────────────
     alerts: {

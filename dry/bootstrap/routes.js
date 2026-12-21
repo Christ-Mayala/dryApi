@@ -239,6 +239,11 @@ const registerApplicationRoutes = async (app) => {
   const trividaAppUpdateRoutes = require('../../dryApp/Trivida/features/appUpdate/route/appUpdate.routes');
   app.use('/api/v1/trivida/app', trividaAppUpdateRoutes);
 
+  // Désinscription des emails de relance Trivida (publique : lien dans l'email
+  // et en-tête List-Unsubscribe pour la désinscription en un clic).
+  const trividaUnsubscribeRoutes = require('../../dryApp/Trivida/features/messaging/route/unsubscribe.routes');
+  app.use('/api/v1/trivida/messaging', injectTrivida, trividaUnsubscribeRoutes);
+
   // ── App Links Android (association de domaine) ─────────────────────────────
   // Google vérifie ce fichier pour activer l'ouverture directe de l'app sur
   // https://dryapi.onrender.com/api/v1/trivida/referral/... (intentFilters).

@@ -300,7 +300,7 @@ exports.removeMember = asyncHandler(async (req, res) => {
     throw httpError('Action non autorisée', 403, 'FORBIDDEN');
   }
   if (isSelf && String(ws.ownerId) === String(actorId)) {
-    throw httpError("Le propriétaire ne peut pas quitter : supprimez l'espace.", 400, 'OWNER_CANNOT_LEAVE');
+    throw httpError("Le propriétaire ne peut pas quitter : supprimez l'espace.", 400, 'CANNOT_REMOVE_OWNER');
   }
 
   const result = svc.removeMember(ws, req.params.userId);

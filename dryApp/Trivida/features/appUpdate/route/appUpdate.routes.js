@@ -16,11 +16,22 @@ const router = express.Router();
 const sendResponse = require('../../../../../dry/utils/http/response');
 
 const manifestPath = path.join(__dirname, '../../../app-update/manifest.json');
+const DEFAULT_MANIFEST = {
+  latest: '1.2.6',
+  minimum: '1.1.1',
+  force: false,
+  message: '',
+  changelog: [],
+  playStoreUrl: 'https://play.google.com/store/apps/details?id=com.christ_mayala.trivida',
+  appStoreUrl: 'https://apps.apple.com/app/trivida',
+};
 
 router.get('/update', (req, res) => {
   try {
     const raw = fs.readFileSync(manifestPath, 'utf8');
-    const manifest = JSON.parse(raw);
+    // Fusion avec les valeurs par défaut : les anciens manifestes sans
+    // « message » ou « playStoreUrl » restent lisibles par l'app mobile.
+    const manifest = { ...DEFAULT_MANIFEST, ...JSON.parse(raw) };
     // Cache court (2 min) : le manifeste doit pouvoir être rafraîchi vite après un deploy.
     res.setHeader('Cache-Control', 'public, max-age=120');
     return sendResponse(res, manifest, 'Manifeste de mise à jour', true);

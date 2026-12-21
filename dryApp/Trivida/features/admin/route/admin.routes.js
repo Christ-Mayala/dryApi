@@ -43,11 +43,23 @@ const {
     getIntelOverview,
     getIntelProfiles,
     getIntelHealth,
+    listAdmins,
+    createAdmin,
+    updateAdmin,
+    deleteAdmin,
+    getFeatureFlags,
+    updateFeatureFlags,
+    getSubscriptionsOverview,
+    getNotificationStats,
+    getIntelGrowth,
+    getIntelDecisions,
+    getIntelPredictions,
 } = require('../controller/admin.controller');
 
 const { protect } = require('../../../../../dry/middlewares/protection/auth.middleware');
 const requireSuperAdmin = require('../middleware/requireSuperAdmin');
 const { withAudit } = require('../../../../../dry/middlewares/audit');
+const sendResponse = require('../../../../../dry/utils/http/response');
 
 // ─── AUTHENTIFICATION ─────────────────────────────────────────────────────────
 router.post('/login', adminLogin);
@@ -87,6 +99,7 @@ router.get('/stats/revenue', protect, requireSuperAdmin(), withAudit('ADMIN_STAT
 router.get('/stats/entities', protect, requireSuperAdmin(), withAudit('ADMIN_STATS_ENTITIES'), getEntityStats);
 
 // Notifications
+router.get('/notifications/stats', protect, requireSuperAdmin(), withAudit('ADMIN_NOTIFICATION_STATS'), getNotificationStats);
 router.get('/notifications', protect, requireSuperAdmin(), withAudit('ADMIN_GET_NOTIFICATIONS'), getNotifications);
 router.patch('/notifications/:id/read', protect, requireSuperAdmin(), withAudit('ADMIN_READ_NOTIFICATION'), markNotificationRead);
 router.patch('/notifications/read-all', protect, requireSuperAdmin(), withAudit('ADMIN_READ_ALL_NOTIFICATIONS'), markAllNotificationsRead);
@@ -107,6 +120,28 @@ router.get('/performance/dashboard', protect, requireSuperAdmin(), withAudit('AD
 router.get('/intel/overview', protect, requireSuperAdmin(), withAudit('ADMIN_INTEL_OVERVIEW'), getIntelOverview);
 router.get('/intel/profiles', protect, requireSuperAdmin(), withAudit('ADMIN_INTEL_PROFILES'), getIntelProfiles);
 router.get('/intel/health', protect, requireSuperAdmin(), withAudit('ADMIN_INTEL_HEALTH'), getIntelHealth);
+router.get('/intel/growth', protect, requireSuperAdmin(), withAudit('ADMIN_INTEL_GROWTH'), getIntelGrowth);
+router.get('/intel/decisions', protect, requireSuperAdmin(), withAudit('ADMIN_INTEL_DECISIONS'), getIntelDecisions);
+router.get('/intel/predictions', protect, requireSuperAdmin(), withAudit('ADMIN_INTEL_PREDICTIONS'), getIntelPredictions);
+
+// Abonnements — vue d'ensemble agrégée (plans, MRR estimé, essais)
+router.get('/subscriptions/overview', protect, requireSuperAdmin(), withAudit('ADMIN_SUBSCRIPTIONS_OVERVIEW'), getSubscriptionsOverview);
+
+// Support — aucun système de tickets n'est encore alimenté par l'app mobile :
+// les routes renvoient une vue vide cohérente au lieu d'une erreur 404.
+router.get('/support/stats', protect, requireSuperAdmin(), withAudit('ADMIN_SUPPORT_STATS'), (req, res) => {
+    sendResponse(res, {
+        openTickets: 0,
+        pendingTickets: 0,
+        resolvedTickets: 0,
+        avgResolutionTime: '—',
+        byType: {},
+        atRiskUsers: [],
+    }, 'Statistiques support (aucun ticket enregistré)');
+});
+router.get('/support/tickets', protect, requireSuperAdmin(), withAudit('ADMIN_SUPPORT_TICKETS'), (req, res) => {
+    sendResponse(res, [], 'Tickets support (aucun ticket enregistré)');
+});
 
 // Journal d'audit
 router.get('/logs', protect, requireSuperAdmin(), withAudit('ADMIN_GET_LOGS'), getAdminLogs);
@@ -120,6 +155,16 @@ router.patch('/users/:id/plan', protect, requireSuperAdmin(true), withAudit('ADM
 // Paramètres (prix, quotas, config)
 router.get('/settings', protect, requireSuperAdmin(true), withAudit('ADMIN_GET_SETTINGS'), getSettings);
 router.patch('/settings', protect, requireSuperAdmin(true), withAudit('ADMIN_UPDATE_SETTINGS'), updateSettings);
+
+// Feature flags (activés/désactivés par plan)
+router.get('/feature-flags', protect, requireSuperAdmin(true), withAudit('ADMIN_GET_FEATURE_FLAGS'), getFeatureFlags);
+router.patch('/feature-flags', protect, requireSuperAdmin(true), withAudit('ADMIN_UPDATE_FEATURE_FLAGS'), updateFeatureFlags);
+
+// Administrateurs (CRUD)
+router.get('/admins', protect, requireSuperAdmin(), withAudit('ADMIN_LIST_ADMINS'), listAdmins);
+router.post('/admins', protect, requireSuperAdmin(true), withAudit('ADMIN_CREATE_ADMIN'), createAdmin);
+router.patch('/admins/:id', protect, requireSuperAdmin(true), withAudit('ADMIN_UPDATE_ADMIN'), updateAdmin);
+router.delete('/admins/:id', protect, requireSuperAdmin(true), withAudit('ADMIN_DELETE_ADMIN'), deleteAdmin);
 
 // App Update
 router.get('/app/update', protect, requireSuperAdmin(true), withAudit('ADMIN_GET_UPDATE'), getAppUpdate);

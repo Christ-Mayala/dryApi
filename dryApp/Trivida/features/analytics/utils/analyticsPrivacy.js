@@ -51,6 +51,8 @@ const ALLOWED_EVENTS = new Set([
   'referral_shared',
   'referral_signup',
   'referral_rewarded',
+  // Scans de reçus (OCR)
+  'receipt_scanned',
   // Notifications / session
   'notification_opened',
   'session_start',

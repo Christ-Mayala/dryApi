@@ -31,6 +31,10 @@ const AdminLogSchema = new mongoose.Schema({
             'stats_export',
             'message_sent',
             'settings_updated',
+            'admin_create',
+            'admin_update',
+            'admin_delete',
+            'feature_flags_update',
         ],
         index: true
     },

@@ -8,8 +8,8 @@ const TrividaUserSchema = new mongoose.Schema({
     password: { type: String, required: true, select: false },
     telephone: { type: String, trim: true },
     
-    // Rôle admin (superadmin = accès complet au panel admin)
-    role: { type: String, enum: ['user', 'admin', 'superadmin', 'client', 'prestataire', 'professional'], default: 'user' },
+    // Rôle admin (superadmin = accès complet au panel admin ; admin/support/analyst = accès lecture)
+    role: { type: String, enum: ['user', 'admin', 'superadmin', 'support', 'analyst', 'client', 'prestataire', 'professional'], default: 'user' },
     
     // Avatar
     avatarUrl: { type: String, default: null },
@@ -32,6 +32,11 @@ const TrividaUserSchema = new mongoose.Schema({
         notifications: { type: Boolean, default: true },
         theme: { type: String, enum: ['light', 'dark', 'auto'], default: 'auto' },
     },
+
+    // Clé API personnelle (FreeLLM) chiffrée au repos — jamais renvoyée par
+    // défaut (select:false), jamais exposée à l'admin. Restaurée uniquement
+    // sur le compte propriétaire (nouveau téléphone).
+    apiKeyEnc: { type: String, select: false, default: null },
 
     // Badges obtenus (fusionnés côté serveur, jamais écrasés)
     badges: {
@@ -59,6 +64,11 @@ const TrividaUserSchema = new mongoose.Schema({
         blockers: { type: [String], default: [] },
         monthlyTargetAmount: { type: Number, default: 0 },
         habits: { type: [String], default: [] },
+        // Statistiques Intel (suivent le compte sur tout téléphone)
+        healthScore: { type: Number, default: 0 },
+        streak: { type: Number, default: 0 },
+        lastStreakMilestone: { type: Number, default: 0 },
+        lastInsightAt: { type: Date, default: null },
         createdAt: { type: Date, default: null },
         updatedAt: { type: Date, default: null },
     },
@@ -78,6 +88,16 @@ const TrividaUserSchema = new mongoose.Schema({
     // Métadonnées de synchronisation
     lastSyncAt: { type: Date },
     deviceIds: { type: [String], default: [] }, // Pour le multi-device
+
+    // Version de l'app installée sur le dernier appareil vu (envoyée par l'app
+    // dans l'en-tête X-App-Version). Sert à cibler les relances « mettre à jour ».
+    appVersion: { type: String, default: null },
+    appVersionAt: { type: Date, default: null },
+
+    // Refus des emails de relance (lien de désinscription / un clic).
+    // Les emails transactionnels (mot de passe, paiement) ne sont pas concernés.
+    emailOptOut: { type: Boolean, default: false },
+    emailOptOutAt: { type: Date, default: null },
 }, {
     timestamps: true,
     versionKey: false,
@@ -85,6 +105,7 @@ const TrividaUserSchema = new mongoose.Schema({
         virtuals: true,
         transform: function(doc, ret) {
             delete ret.password;
+            delete ret.apiKeyEnc;
             delete ret.refreshTokens;
             delete ret.resetCode;
             delete ret.resetCodeExpires;

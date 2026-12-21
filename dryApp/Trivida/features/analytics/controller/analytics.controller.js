@@ -20,7 +20,7 @@ const { sanitizeEventBatch } = require('../utils/analyticsPrivacy');
 // inter-utilisateurs (funnel, rétention, métriques métier) sont réservés aux
 // administrateurs : ils exposent l'activité de tous les comptes.
 const MAX_EVENTS_PER_BATCH = 200;
-const isAdmin = (req) => ['admin', 'superadmin'].includes(req.user?.role);
+const isAdmin = (req) => ['admin', 'superadmin', 'support', 'analyst'].includes(req.user?.role);
 function requireAdmin(req) {
   if (!isAdmin(req)) throw httpError('Accès réservé aux administrateurs', 403);
 }
@@ -148,17 +148,28 @@ exports.getRetention = asyncHandler(async (req, res) => {
   const weekAgo = new Date(today.getTime() - 7 * 24 * 60 * 60 * 1000);
   const monthAgo = new Date(today.getTime() - 30 * 24 * 60 * 60 * 1000);
   
-  const [dau, wau, mau] = await Promise.all([
+  const [dau, wau, mau, firstTransaction, firstSavingGoal, day7Returns] = await Promise.all([
     EventModel.distinct('userId', { date: { $gte: today } }).then(ids => ids.length),
     EventModel.distinct('userId', { date: { $gte: weekAgo } }).then(ids => ids.length),
     EventModel.distinct('userId', { date: { $gte: monthAgo } }).then(ids => ids.length),
+    EventModel.countDocuments({ event: 'first_transaction', date: { $gte: since } }),
+    EventModel.countDocuments({ event: 'first_saving_goal', date: { $gte: since } }),
+    EventModel.distinct('userId', { event: 'week_return', 'props.period': 'D7', date: { $gte: since } }).then(ids => ids.length),
   ]);
   
   sendResponse(res, {
     period: `${days} jours`,
     newUsers,
-    retention: { D1: retentionD1, D3: retentionD3, D7: retentionD7, D30: retentionD30 },
+    // Format lisible par le panel admin (majuscules) + alias minuscules.
+    retention: { D1: retentionD1, D3: retentionD3, D7: retentionD7, D30: retentionD30, d1: retentionD1, d3: retentionD3, d7: retentionD7, d30: retentionD30 },
     engagement: { DAU: dau, WAU: wau, MAU: mau },
+    dau: { wau, mau },
+    funnel: {
+      totalUsers: newUsers,
+      firstTransaction,
+      firstSavingGoal,
+      day7Returns,
+    },
     dauWauRatio: wau > 0 ? Math.round((dau / wau) * 100) : 0,
     wauMauRatio: mau > 0 ? Math.round((wau / mau) * 100) : 0,
   }, 'Métriques de rétention');

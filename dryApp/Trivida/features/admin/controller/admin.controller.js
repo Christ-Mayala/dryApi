@@ -40,7 +40,37 @@ const AdminNotificationSchema = require('../model/adminNotification.schema.js');
 const AdminSettingsSchema   = require('../model/adminSettings.schema.js');
 const { generateExcel, generateCSV, formatDateForExport, formatXAF } = require('../services/adminExport.service');
 const { createAndBroadcastNotification } = require('../services/adminSocket.service');
-const { sendBulkMessage, renderTemplate } = require('../services/adminMessaging.service');
+const { sendBulkMessage, renderTemplate, analyzeSpamRisk, buildUnsubscribeUrl, getMessageTemplates } = require('../services/adminMessaging.service');
+const fs = require('fs');
+const path = require('path');
+const RecurringFlowSchema = require('../../recurringFlow/model/recurringFlow.schema');
+const WorkspaceSchema = require('../../workspace/model/workspace.schema');
+
+// Le manifeste de mise à jour est un vrai fichier : l'admin le modifie, et
+// l'app le lit via GET /api/v1/trivida/app/update.
+const APP_UPDATE_MANIFEST_PATH = path.join(__dirname, '../../../app-update/manifest.json');
+const DEFAULT_APP_MANIFEST = {
+    latest: '1.2.6',
+    minimum: '1.1.1',
+    force: false,
+    message: '',
+    changelog: [],
+    playStoreUrl: 'https://play.google.com/store/apps/details?id=com.christ_mayala.trivida',
+    appStoreUrl: 'https://apps.apple.com/app/trivida',
+};
+
+function readAppManifestFile() {
+    try {
+        const raw = fs.readFileSync(APP_UPDATE_MANIFEST_PATH, 'utf8');
+        return { ...DEFAULT_APP_MANIFEST, ...JSON.parse(raw) };
+    } catch (e) {
+        return { ...DEFAULT_APP_MANIFEST };
+    }
+}
+
+function writeAppManifestFile(manifest) {
+    fs.writeFileSync(APP_UPDATE_MANIFEST_PATH, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // UTILITAIRES
@@ -110,8 +140,8 @@ exports.adminLogin = asyncHandler(async (req, res) => {
         throw httpError('Identifiants incorrects', 401);
     }
     
-    // Vérifier le rôle (admin ou superadmin)
-    if (user.role !== 'superadmin' && user.role !== 'admin') {
+    // Vérifier le rôle (superadmin, admin, support, analyst)
+    if (!['superadmin', 'admin', 'support', 'analyst'].includes(user.role)) {
         throw httpError('Accès réservé aux administrateurs', 403);
     }
     
@@ -301,13 +331,21 @@ exports.getUsersEnriched = asyncHandler(async (req, res) => {
  */
 exports.getUserById = asyncHandler(async (req, res) => {
     const User = req.getModel('User');
-    const user = await User.findById(req.params.id).lean();
+    // +apiKeyEnc pour savoir si une clé API est configurée, sans jamais la renvoyer.
+    const user = await User.findById(req.params.id).select('+apiKeyEnc').lean();
     
     if (!user) {
         throw httpError('Utilisateur introuvable', 404);
     }
-    
-    // Récupérer les stats d'activité de l'utilisateur
+
+    const hasApiKey = !!user.apiKeyEnc;
+    delete user.apiKeyEnc;
+    delete user.password;
+    delete user.refreshTokens;
+    delete user.resetCode;
+    delete user.resetCodeExpires;
+
+    // Récupérer les stats d'activité de l'utilisateur (tous les modules)
     const stats = {};
     
     const entities = [
@@ -317,18 +355,85 @@ exports.getUserById = asyncHandler(async (req, res) => {
         { name: 'debts', schema: DebtSchema, modelName: 'TrividaDebt' },
         { name: 'savingsGoals', schema: SavingsGoalSchema, modelName: 'TrividaSavingsGoal' },
         { name: 'invoices', schema: InvoiceSchema, modelName: 'TrividaInvoice' },
+        { name: 'activityRecettes', schema: ActivityRecetteSchema, modelName: 'TrividaActivityRecette' },
+        { name: 'stocks', schema: StockSchema, modelName: 'TrividaStock' },
+        { name: 'productCatalog', schema: ProductCatalogSchema, modelName: 'TrividaProductCatalog' },
+        { name: 'businessProfiles', schema: BusinessProfileSchema, modelName: 'TrividaBusinessProfile' },
+        { name: 'recurringFlows', schema: RecurringFlowSchema, modelName: 'TrividaRecurringFlow' },
+        { name: 'workspaces', schema: WorkspaceSchema, modelName: 'TrividaWorkspace', filter: { ownerId: req.params.id } },
     ];
     
-    for (const entity of entities) {
+    const counts = await Promise.all(entities.map(async (entity) => {
         try {
             const Model = req.getModel(entity.modelName, entity.schema);
-            stats[entity.name] = await Model.countDocuments({ userId: req.params.id });
+            const count = await Model.countDocuments({ ...(entity.filter || { userId: req.params.id }) });
+            return [entity.name, count];
         } catch (e) {
-            stats[entity.name] = 0;
+            return [entity.name, 0];
         }
-    }
+    }));
+    counts.forEach(([name, count]) => { stats[name] = count; });
+
+    // Scans de reçus de l'utilisateur (événements analytics anonymisés)
+    try {
+        const AnalyticsEventSchema = require('../../analytics/model/analyticsEvent.schema');
+        const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
+        stats.receiptScans = await EventModel.countDocuments({
+            userId: req.params.id,
+            event: { $in: ['receipt_scanned', 'receipt_scan', 'scan_receipt'] },
+        });
+    } catch (e) { stats.receiptScans = 0; }
+
+    // Détails récents utiles à l'admin : dernières transactions + objectifs d'épargne.
+    let recentTransactions = [];
+    let savingsGoals = [];
+    try {
+        const TxModel = req.getModel('TrividaTransaction', TransactionSchema);
+        recentTransactions = await TxModel.find({ userId: req.params.id, deleted: { $ne: true } })
+            .sort({ date: -1 })
+            .limit(10)
+            .select('type category amount date description moduleType isBusiness')
+            .lean();
+    } catch (e) { recentTransactions = []; }
+    try {
+        const SgModel = req.getModel('TrividaSavingsGoal', SavingsGoalSchema);
+        savingsGoals = await SgModel.find({ userId: req.params.id, deleted: { $ne: true } })
+            .sort({ createdAt: -1 })
+            .limit(20)
+            .select('name targetAmount currentAmount targetDate createdAt')
+            .lean();
+    } catch (e) { savingsGoals = []; }
+
+    // Profil complet (préférences, badges, stats Intel, appareils) : l'admin voit tout
+    // sauf les secrets (mot de passe, tokens, clé API en clair).
+    const profile = {
+        preferences: {
+            country: user.preferences?.country || null,
+            currency: user.preferences?.currency || 'XAF',
+            monthlyBudget: user.preferences?.monthlyBudget || 0,
+            language: user.preferences?.language || 'fr',
+            theme: user.preferences?.theme || 'auto',
+            notifications: user.preferences?.notifications !== false,
+        },
+        hasApiKey,
+        badges: user.badges || [],
+        intelProfile: user.intelProfile || null,
+        devices: Array.isArray(user.deviceIds) ? user.deviceIds : [],
+        aiQuota: {
+            requestsToday: user.aiRequestsToday || 0,
+            bonusRequests: user.aiBonusRequests || 0,
+            resetAt: user.aiRequestsResetAt || null,
+        },
+        security: {
+            lastLogin: user.lastLogin || null,
+            lastIp: user.lastIp || null,
+            lastSyncAt: user.lastSyncAt || null,
+            accountCreatedAt: user.createdAt || null,
+            accountUpdatedAt: user.updatedAt || null,
+        },
+    };
     
-    sendResponse(res, { ...user, activityStats: stats }, 'Détail utilisateur récupéré');
+    sendResponse(res, { ...user, profile, recentTransactions, savingsGoals, activityStats: stats }, 'Détail utilisateur récupéré');
 });
 
 /**
@@ -461,6 +566,61 @@ exports.getOverview = asyncHandler(async (req, res) => {
         User.countDocuments({ lockUntil: { $gt: now } }),
     ]);
     
+    // ── Statistiques clés de l'application (activité, finances, scans, objectifs, Intel) ──
+    const [
+        totalTransactions, totalCustomers, totalActivities, totalDebts,
+        totalSavingsGoals, totalInvoices, totalStocks, totalProducts,
+        totalBusinessProfiles, totalRecurringFlows, totalScans,
+    ] = await Promise.all([
+        countEntity(req, 'TrividaTransaction', TransactionSchema),
+        countEntity(req, 'TrividaCustomer', CustomerSchema),
+        countEntity(req, 'TrividaActivity', ActivitySchema),
+        countEntity(req, 'TrividaDebt', DebtSchema),
+        countEntity(req, 'TrividaSavingsGoal', SavingsGoalSchema),
+        countEntity(req, 'TrividaInvoice', InvoiceSchema),
+        countEntity(req, 'TrividaStock', StockSchema),
+        countEntity(req, 'TrividaProductCatalog', ProductCatalogSchema),
+        countEntity(req, 'TrividaBusinessProfile', BusinessProfileSchema),
+        countEntity(req, 'TrividaRecurringFlow', RecurringFlowSchema),
+        countScans(req),
+    ]);
+
+    // Finances : volumes saisis par les utilisateurs (revenus / dépenses).
+    let totalIncome = 0;
+    let totalExpense = 0;
+    try {
+        const TxModel = req.getModel('TrividaTransaction', TransactionSchema);
+        const agg = await TxModel.aggregate([
+            { $match: { deleted: { $ne: true } } },
+            { $group: {
+                _id: null,
+                income: { $sum: { $cond: [{ $in: ['$type', ['revenu', 'revenue', 'income']] }, { $abs: { $ifNull: ['$amount', 0] } }, 0] } },
+                expense: { $sum: { $cond: [{ $in: ['$type', ['depense', 'expense', 'depense_fixe', 'retrait_epargne']] }, { $abs: { $ifNull: ['$amount', 0] } }, 0] } },
+            } },
+        ]);
+        totalIncome = agg[0]?.income || 0;
+        totalExpense = agg[0]?.expense || 0;
+    } catch (e) { /* transaction collection vide */ }
+
+    // Intel : statistiques agrégées des profils
+    let avgStreak = 0;
+    let avgHealthScore = 0;
+    let intelProfiles = 0;
+    try {
+        const intelAgg = await User.aggregate([
+            { $match: { status: 'active' } },
+            { $group: {
+                _id: null,
+                avgStreak: { $avg: { $ifNull: ['$intelProfile.streak', 0] } },
+                avgHealth: { $avg: { $ifNull: ['$intelProfile.healthScore', 0] } },
+                profiles: { $sum: { $cond: [{ $ne: [{ $ifNull: ['$intelProfile.mainGoal', null] }, null] }, 1, 0] } },
+            } },
+        ]);
+        avgStreak = Math.round(intelAgg[0]?.avgStreak || 0);
+        avgHealthScore = Math.round(intelAgg[0]?.avgHealth || 0);
+        intelProfiles = intelAgg[0]?.profiles || 0;
+    } catch (e) { /* intelProfile absent */ }
+
     sendResponse(res, {
         totalUsers,
         activeUsers,
@@ -472,6 +632,43 @@ exports.getOverview = asyncHandler(async (req, res) => {
         usersActiveToday,
         deletedUsers,
         lockedUsers,
+        // Objectifs & activité
+        savingsGoals: totalSavingsGoals,
+        transactions: totalTransactions,
+        customers: totalCustomers,
+        activities: totalActivities,
+        debts: totalDebts,
+        invoices: totalInvoices,
+        stocks: totalStocks,
+        products: totalProducts,
+        businessProfiles: totalBusinessProfiles,
+        recurringFlows: totalRecurringFlows,
+        // Scans de reçus (événements analytics)
+        scans: totalScans,
+        // Finances agrégées
+        finances: {
+            totalIncome,
+            totalExpense,
+            net: totalIncome - totalExpense,
+        },
+        // Intel
+        intel: {
+            profiles: intelProfiles,
+            avgStreak,
+            avgHealthScore,
+        },
+        entities: {
+            transactions: totalTransactions,
+            customers: totalCustomers,
+            activities: totalActivities,
+            debts: totalDebts,
+            savingsGoals: totalSavingsGoals,
+            invoices: totalInvoices,
+            stocks: totalStocks,
+            products: totalProducts,
+            businessProfiles: totalBusinessProfiles,
+            recurringFlows: totalRecurringFlows,
+        },
     }, 'Statistiques globales récupérées');
 });
 
@@ -702,44 +899,79 @@ exports.getAdminLogs = asyncHandler(async (req, res) => {
  * Lire le manifest de mise à jour actuel
  */
 exports.getAppUpdate = asyncHandler(async (req, res) => {
-    // Le manifest est stocké en variable globale dans routes.js
-    // On le lit depuis le req (injecté par le middleware)
-    const manifest = req.appUpdateManifest || {
-        latest: '1.2.0',
-        minimum: '1.1.1',
-        force: false,
-        changelog: [],
-    };
-    
+    const manifest = readAppManifestFile();
     sendResponse(res, manifest, 'Manifest de mise à jour');
 });
 
 /**
  * PATCH /admin/app/update
- * Modifier le manifest de mise à jour
+ * Modifier le manifest de mise à jour (écrit dans app-update/manifest.json).
+ * C'est ce fichier que l'app lit via GET /api/v1/trivida/app/update.
  * Body: { latest?, minimum?, force?, changelog? }
  */
+const SEMVER_RE = /^\d+\.\d+\.\d+$/;
+function compareSemver(a, b) {
+    const pa = String(a).split('.').map(n => parseInt(n, 10) || 0);
+    const pb = String(b).split('.').map(n => parseInt(n, 10) || 0);
+    for (let i = 0; i < 3; i++) {
+        const diff = (pa[i] || 0) - (pb[i] || 0);
+        if (diff !== 0) return diff;
+    }
+    return 0;
+}
+
 exports.updateAppManifest = asyncHandler(async (req, res) => {
-    const { latest, minimum, force, changelog } = req.body;
+    const { latest, minimum, force, message, changelog, playStoreUrl, appStoreUrl } = req.body;
+    const manifest = readAppManifestFile();
     
-    const manifest = req.appUpdateManifest || {
-        latest: '1.2.0',
-        minimum: '1.1.1',
-        force: false,
-        changelog: [],
-    };
+    if (latest !== undefined) {
+        if (typeof latest !== 'string' || !SEMVER_RE.test(latest.trim())) {
+            throw httpError('Version latest invalide (format attendu : 1.2.3)', 400);
+        }
+        manifest.latest = latest.trim();
+    }
+    if (minimum !== undefined) {
+        if (typeof minimum !== 'string' || !SEMVER_RE.test(minimum.trim())) {
+            throw httpError('Version minimum invalide (format attendu : 1.2.3)', 400);
+        }
+        manifest.minimum = minimum.trim();
+    }
+    if (compareSemver(manifest.minimum, manifest.latest) > 0) {
+        throw httpError('La version minimum ne peut pas être supérieure à la version latest', 400);
+    }
+    if (force !== undefined) manifest.force = !!force;
+    if (message !== undefined) {
+        if (typeof message !== 'string') {
+            throw httpError('message doit être un texte', 400);
+        }
+        // Message libre affiché dans l'écran de mise à jour (forcée ou conseillée).
+        manifest.message = message.trim().slice(0, 1000);
+    }
+    for (const [field, value] of [['playStoreUrl', playStoreUrl], ['appStoreUrl', appStoreUrl]]) {
+        if (value === undefined) continue;
+        if (typeof value !== 'string' || !/^https:\/\/\S+$/i.test(value.trim())) {
+            throw httpError(`${field} doit être une URL https valide`, 400);
+        }
+        manifest[field] = value.trim().slice(0, 500);
+    }
+    if (changelog !== undefined) {
+        if (!Array.isArray(changelog)) {
+            throw httpError('changelog doit être une liste de textes', 400);
+        }
+        manifest.changelog = changelog.map(line => String(line).trim()).filter(Boolean).slice(0, 30);
+    }
     
-    if (latest !== undefined) manifest.latest = latest;
-    if (minimum !== undefined) manifest.minimum = minimum;
-    if (force !== undefined) manifest.force = force;
-    if (changelog !== undefined) manifest.changelog = changelog;
-    
-    // Sauvegarder via req (le routeur doit exposer appUpdateManifest)
-    req.appUpdateManifest = manifest;
+    writeAppManifestFile(manifest);
     
     // Logger l'action
     await logAdminAction(req, 'app_update_manifest', {
-        extra: { manifest },
+        extra: {
+            latest: manifest.latest,
+            minimum: manifest.minimum,
+            force: manifest.force,
+            message: manifest.message,
+            playStoreUrl: manifest.playStoreUrl,
+        },
     });
     
     sendResponse(res, manifest, 'Manifest de mise à jour mis à jour');
@@ -1228,6 +1460,15 @@ exports.sendMessage = asyncHandler(async (req, res) => {
     // Charger les paramètres pour WhatsApp config et templates
     let settings = await AdminSettings.findOne();
     if (!settings) settings = await AdminSettings.create({});
+
+    // Templates propres : on ne garde que les nouveaux (les anciens sont supprimés).
+    const cleanTemplates = getMessageTemplates();
+    const dbTemplates = (settings.messageTemplates && typeof settings.messageTemplates === 'object' && !Array.isArray(settings.messageTemplates))
+        ? settings.messageTemplates : {};
+    const templates = { ...cleanTemplates };
+    for (const k of Object.keys(dbTemplates)) {
+        if (Object.prototype.hasOwnProperty.call(cleanTemplates, k)) templates[k] = dbTemplates[k];
+    }
     
     // Construire le filtre utilisateur
     let filter = {};
@@ -1280,6 +1521,11 @@ exports.sendMessage = asyncHandler(async (req, res) => {
             };
             break;
         }
+        case 'outdated':
+            // App pas à jour : version inconnue (ancienne app qui n'envoie pas
+            // encore sa version) ou version inférieure à `latest` du manifeste.
+            filter = { status: 'active' };
+            break;
         case 'custom':
             if (!userIds || !Array.isArray(userIds) || userIds.length === 0) {
                 throw httpError('userIds requis pour target=custom', 400);
@@ -1287,10 +1533,27 @@ exports.sendMessage = asyncHandler(async (req, res) => {
             filter = { _id: { $in: userIds } };
             break;
         default:
-            throw httpError('target invalide. Valeurs: all, free, basic, premium, expiring, inactive, no_activity, custom', 400);
+            throw httpError('target invalide. Valeurs: all, free, basic, premium, expiring, inactive, no_activity, outdated, custom', 400);
     }
     
-    const users = await User.find(filter).select('name email telephone premiumPlan premiumUntil').lean();
+    let users = await User.find(filter).select('name email telephone premiumPlan premiumUntil appVersion emailOptOut').lean();
+
+    const sendsEmail = channel === 'email' || channel === 'both' || channel === 'email_sms';
+    const manifest = readAppManifestFile();
+    const updateUrl = manifest.playStoreUrl || DEFAULT_APP_MANIFEST.playStoreUrl;
+
+    // Ciblage « app à mettre à jour » : version inconnue ou < latest.
+    if (target === 'outdated') {
+        users = users.filter(u => !u.appVersion || compareSemver(u.appVersion, manifest.latest) < 0);
+    }
+
+    // Anti-spam : les utilisateurs désinscrits ne reçoivent plus d'email.
+    let skippedOptOut = 0;
+    if (sendsEmail) {
+        const before = users.length;
+        users = users.filter(u => !u.emailOptOut && u.email);
+        skippedOptOut = before - users.length;
+    }
     
     if (users.length === 0) {
         throw httpError('Aucun utilisateur trouvé pour ce filtre', 404);
@@ -1300,30 +1563,37 @@ exports.sendMessage = asyncHandler(async (req, res) => {
     let finalSubject = subject || 'Message Trivida';
     const finalMessage = message;
     
-    if (templateKey && settings.messageTemplates?.[templateKey]) {
-        const tpl = settings.messageTemplates[templateKey];
+    if (templateKey && templates?.[templateKey]) {
+        const tpl = templates[templateKey];
         finalSubject = tpl.subject;
         // Le template sera rendu pour chaque user individuellement
     }
     
     // Envoyer en lot (variables rendues individuellement)
     const results = [];
+    // Cadence d'envoi : un rafale trop rapide déclenche les filtres anti-spam
+    // du fournisseur (Brevo) et des boîtes de réception.
+    const SEND_DELAY_MS = Number(process.env.MESSAGING_SEND_DELAY_MS) || 400;
     for (const user of users) {
         const vars = {
             name: user.name || '',
             email: user.email || '',
             plan: user.premiumPlan || 'free',
             expiry: user.premiumUntil ? new Date(user.premiumUntil).toLocaleDateString('fr-FR') : '',
+            version: manifest.latest || '',
+            updateUrl: updateUrl,
+            appVersion: user.appVersion || '',
         };
         
         // Rendre les variables {name}, {plan}, etc. dans le message et le sujet
-        const tplBody = templateKey ? settings.messageTemplates[templateKey]?.body : message;
-        const tplSubject = templateKey ? settings.messageTemplates[templateKey]?.subject : subject;
+        const tplBody = templateKey ? templates[templateKey]?.body : message;
+        const tplSubject = templateKey ? templates[templateKey]?.subject : subject;
         const userMessage = renderTemplate(tplBody || message, vars);
         const userSubject = renderTemplate(tplSubject || subject || 'Message Trivida', vars);
         
         // Convertir en HTML pour l'email
         const htmlMessage = userMessage.replace(/\n/g, '<br>');
+        const unsubscribeUrl = buildUnsubscribeUrl(user._id);
         
         // Envoyer email avec template pro Trivida
         let emailResult = null;
@@ -1331,6 +1601,11 @@ exports.sendMessage = asyncHandler(async (req, res) => {
             const { sendEmail } = require('../services/adminMessaging.service');
             const emailService = require('../../../../../dry/services/auth/email.service');
             const rawTemplate = emailService.loadTemplate('trivida-admin-message.html');
+            // Pour une relance de mise à jour, le bouton pointe vers la boutique
+            // (Play Store / App Store) au lieu de la page d'accueil.
+            const isUpdate = String(templateKey || '').toLowerCase().startsWith('update');
+            const ctaUrl = isUpdate ? updateUrl : emailService.resolveAppUrl('trivida');
+            const ctaLabel = isUpdate ? 'Mettre à jour Trivida' : 'Ouvrir Trivida';
             let html;
             if (rawTemplate) {
                 html = emailService.renderTemplate(rawTemplate, {
@@ -1338,16 +1613,25 @@ exports.sendMessage = asyncHandler(async (req, res) => {
                     MESSAGE: htmlMessage,
                     SUBJECT: userSubject,
                     APP_URL: emailService.resolveAppUrl('trivida'),
+                    CTA_URL: ctaUrl,
+                    CTA_LABEL: ctaLabel,
+                    UNSUBSCRIBE_URL: unsubscribeUrl,
                     YEAR: new Date().getFullYear(),
                 });
             } else {
                 // Fallback si template manquant
-                html = `<div style="font-family:system-ui,sans-serif;max-width:600px;margin:0 auto;padding:20px;"><div style="background:linear-gradient(135deg,#006B4D,#005A41);color:white;padding:20px;border-radius:12px 12px 0 0;"><h1 style="margin:0;font-size:20px;">Trivida</h1></div><div style="background:#111413;padding:24px;border-radius:0 0 12px 12px;color:#e2e8f0;"><div style="line-height:1.8;font-size:15px;">${htmlMessage}</div></div></div>`;
+                html = `<div style="font-family:system-ui,sans-serif;max-width:600px;margin:0 auto;padding:20px;"><div style="background:linear-gradient(135deg,#006B4D,#005A41);color:white;padding:20px;border-radius:12px 12px 0 0;"><h1 style="margin:0;font-size:20px;">Trivida</h1></div><div style="background:#111413;padding:24px;border-radius:0 0 12px 12px;color:#e2e8f0;"><div style="line-height:1.8;font-size:15px;">${htmlMessage}</div><p style="font-size:12px;color:#94a3b8;margin-top:24px;"><a href="${unsubscribeUrl}" style="color:#94a3b8;">Se désinscrire</a></p></div></div>`;
             }
             emailResult = await sendEmail({
                 to: user.email,
                 subject: userSubject,
                 html,
+                // Version texte brut + en-têtes de désinscription : moins de spam.
+                text: `${userMessage}\n\n---\nSe désinscrire : ${unsubscribeUrl}`,
+                headers: {
+                    'List-Unsubscribe': `<${unsubscribeUrl}>`,
+                    'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+                },
             });
         }
         
@@ -1390,6 +1674,8 @@ exports.sendMessage = asyncHandler(async (req, res) => {
             user: { name: user.name, email: user.email },
             ...result,
         });
+
+        if (users.length > 1) await new Promise(r => setTimeout(r, SEND_DELAY_MS));
     }
     
     // Résumé
@@ -1402,6 +1688,8 @@ exports.sendMessage = asyncHandler(async (req, res) => {
         whatsappFailed: results.reduce((s, r) => s + (r.whatsapp?.failed || 0), 0),
         smsSent: results.reduce((s, r) => s + (r.sms?.sent || 0), 0),
         smsFailed: results.reduce((s, r) => s + (r.sms?.failed || 0), 0),
+        skippedOptOut,
+        warnings: analyzeSpamRisk(finalSubject, finalMessage),
     };
     
     await logAdminAction(req, 'message_sent', {
@@ -1419,8 +1707,15 @@ exports.getMessageTemplates = asyncHandler(async (req, res) => {
     const AdminSettings = req.getModel('TrividaAdminSettings', AdminSettingsSchema);
     let settings = await AdminSettings.findOne();
     if (!settings) settings = await AdminSettings.create({});
-    
-    sendResponse(res, settings.messageTemplates, 'Templates récupérés');
+
+    const cleanTemplates = getMessageTemplates();
+    const dbTemplates = (settings.messageTemplates && typeof settings.messageTemplates === 'object' && !Array.isArray(settings.messageTemplates))
+        ? settings.messageTemplates : {};
+    const templates = { ...cleanTemplates };
+    for (const k of Object.keys(dbTemplates)) {
+        if (Object.prototype.hasOwnProperty.call(cleanTemplates, k)) templates[k] = dbTemplates[k];
+    }
+    sendResponse(res, templates, 'Templates récupérés');
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1483,6 +1778,25 @@ exports.getPerformanceDashboard = asyncHandler(async (req, res) => {
         countEntity(req, 'TrividaBusinessProfile', BusinessProfileSchema),
     ]);
     
+    // Intel : moyennes des profils (streak, santé financière, profils renseignés)
+    let intelSummary = { profiles: 0, avgStreak: 0, avgHealthScore: 0 };
+    try {
+        const intelAgg = await User.aggregate([
+            { $match: { status: 'active' } },
+            { $group: {
+                _id: null,
+                avgStreak: { $avg: { $ifNull: ['$intelProfile.streak', 0] } },
+                avgHealth: { $avg: { $ifNull: ['$intelProfile.healthScore', 0] } },
+                profiles: { $sum: { $cond: [{ $ne: [{ $ifNull: ['$intelProfile.mainGoal', null] }, null] }, 1, 0] } },
+            } },
+        ]);
+        intelSummary = {
+            profiles: intelAgg[0]?.profiles || 0,
+            avgStreak: Math.round(intelAgg[0]?.avgStreak || 0),
+            avgHealthScore: Math.round(intelAgg[0]?.avgHealth || 0),
+        };
+    } catch (e) { /* intelProfile absent */ }
+
     // Revenus
     let settings = null;
     try {
@@ -1522,6 +1836,11 @@ exports.getPerformanceDashboard = asyncHandler(async (req, res) => {
         ai: { requestsToday: aiRequestsToday, activeUsers: usersWithAI, quotaReached: usersQuotaReached, quotaLimit: settings?.aiQuotaPerDay || 3 },
         // Entités
         entities: { transactions: totalTransactions, customers: totalCustomers, activities: totalActivities, debts: totalDebts, savingsGoals: totalSavingsGoals, invoices: totalInvoices, stocks: totalStocks, products: totalProducts, businessProfiles: totalBusinessProfiles },
+        // Scans & Intel
+        scans: await countScans(req),
+        intel: intelSummary,
+        avgStreak: intelSummary.avgStreak,
+        avgHealthScore: intelSummary.avgHealthScore,
         // Revenus
         revenue: { estimatedMonthly: estimatedRevenue, expiringIn7Days, planPrices: prices },
         // Ratios
@@ -1716,6 +2035,19 @@ async function countEntity(req, modelName, schema) {
     }
 }
 
+/** Nombre de scans de reçus enregistrés dans les événements analytics. */
+async function countScans(req) {
+    try {
+        const AnalyticsEventSchema = require('../../analytics/model/analyticsEvent.schema');
+        const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
+        return await EventModel.countDocuments({
+            event: { $in: ['receipt_scanned', 'receipt_scan', 'scan_receipt'] },
+        });
+    } catch (e) {
+        return 0;
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // SEED ADMINS — endpoint temporaire pour créer admin + superadmin
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1829,4 +2161,397 @@ exports.seedAdmins = asyncHandler(async (req, res) => {
             hasSuperadmin
         }
     }, 'Seed admins terminé');
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ADMINISTRATEURS (CRUD)
+// ═══════════════════════════════════════════════════════════════════════════════
+const ADMIN_ROLES = ['admin', 'superadmin', 'support', 'analyst'];
+
+function stripAdminUser(doc) {
+    const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
+    delete obj.password;
+    delete obj.refreshTokens;
+    delete obj.resetCode;
+    delete obj.resetCodeExpires;
+    delete obj.apiKeyEnc;
+    return obj;
+}
+
+/** GET /admin/admins — liste des comptes admin (admin, superadmin, support, analyst) */
+exports.listAdmins = asyncHandler(async (req, res) => {
+    const User = req.getModel('User');
+    const admins = await User.find({ role: { $in: ADMIN_ROLES } })
+        .select('name email role status createdAt lastLogin')
+        .sort({ createdAt: 1 })
+        .lean();
+    sendResponse(res, admins, 'Administrateurs récupérés');
+});
+
+/** POST /admin/admins — créer un administrateur */
+exports.createAdmin = asyncHandler(async (req, res) => {
+    const User = req.getModel('User');
+    const { name, email, password, role } = req.body || {};
+    if (!name || !email || !password) {
+        throw httpError('Nom, email et mot de passe obligatoires', 400);
+    }
+    if (typeof password !== 'string' || password.length < 6) {
+        throw httpError('Le mot de passe doit contenir au moins 6 caractères', 400);
+    }
+    if (!ADMIN_ROLES.includes(role)) {
+        throw httpError(`Rôle invalide. Valeurs acceptées : ${ADMIN_ROLES.join(', ')}`, 400);
+    }
+    const normalizedEmail = String(email).toLowerCase().trim();
+    const existing = await User.findOne({ email: normalizedEmail }).lean();
+    if (existing) {
+        throw httpError('Un compte existe déjà avec cet email', 409);
+    }
+    const created = await User.create({
+        name: String(name).trim(),
+        email: normalizedEmail,
+        password,
+        role,
+        status: 'active',
+    });
+    await logAdminAction(req, 'admin_create', { extra: { email: normalizedEmail, role } });
+    sendResponse(res, stripAdminUser(created), 'Administrateur créé');
+});
+
+/** PATCH /admin/admins/:id — modifier nom et rôle */
+exports.updateAdmin = asyncHandler(async (req, res) => {
+    const User = req.getModel('User');
+    const admin = await User.findById(req.params.id);
+    if (!admin || !ADMIN_ROLES.includes(admin.role)) {
+        throw httpError('Administrateur introuvable', 404);
+    }
+    const { name, role } = req.body || {};
+    if (role !== undefined) {
+        if (!ADMIN_ROLES.includes(role)) {
+            throw httpError(`Rôle invalide. Valeurs acceptées : ${ADMIN_ROLES.join(', ')}`, 400);
+        }
+        if (String(admin._id) === String(req.user._id) && role !== admin.role) {
+            throw httpError('Vous ne pouvez pas modifier votre propre rôle', 400);
+        }
+        if (admin.role === 'superadmin' && role !== 'superadmin') {
+            const superadmins = await User.countDocuments({ role: 'superadmin' });
+            if (superadmins <= 1) {
+                throw httpError('Impossible de rétrograder le dernier superadmin', 400);
+            }
+        }
+        admin.role = role;
+    }
+    if (typeof name === 'string' && name.trim()) {
+        admin.name = name.trim();
+    }
+    await admin.save();
+    await logAdminAction(req, 'admin_update', { extra: { email: admin.email, role: admin.role, name: admin.name } });
+    sendResponse(res, stripAdminUser(admin), 'Administrateur mis à jour');
+});
+
+/** DELETE /admin/admins/:id — retirer l'accès admin (le compte utilisateur reste) */
+exports.deleteAdmin = asyncHandler(async (req, res) => {
+    const User = req.getModel('User');
+    const admin = await User.findById(req.params.id);
+    if (!admin || !ADMIN_ROLES.includes(admin.role)) {
+        throw httpError('Administrateur introuvable', 404);
+    }
+    if (String(admin._id) === String(req.user._id)) {
+        throw httpError('Vous ne pouvez pas retirer votre propre accès', 400);
+    }
+    if (admin.role === 'superadmin') {
+        const superadmins = await User.countDocuments({ role: 'superadmin' });
+        if (superadmins <= 1) {
+            throw httpError('Impossible de supprimer le dernier superadmin', 400);
+        }
+    }
+    admin.role = 'user';
+    await admin.save();
+    await logAdminAction(req, 'admin_delete', { extra: { email: admin.email } });
+    sendResponse(res, { _id: admin._id }, 'Accès administrateur retiré');
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// FEATURE FLAGS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+async function getOrCreateAdminSettings(req) {
+    const AdminSettings = req.getModel('TrividaAdminSettings', AdminSettingsSchema);
+    let settings = await AdminSettings.findOne();
+    if (!settings) settings = await AdminSettings.create({});
+    return settings;
+}
+
+/** GET /admin/feature-flags */
+exports.getFeatureFlags = asyncHandler(async (req, res) => {
+    const settings = await getOrCreateAdminSettings(req);
+    sendResponse(res, settings.featureFlags || {}, 'Feature flags récupérés');
+});
+
+/** PATCH /admin/feature-flags — Body: { flags: { ocr: { free: true, premium: true, global: false }, ... } } */
+exports.updateFeatureFlags = asyncHandler(async (req, res) => {
+    const { flags } = req.body || {};
+    if (!flags || typeof flags !== 'object' || Array.isArray(flags)) {
+        throw httpError('Le champ flags est obligatoire (objet)', 400);
+    }
+    const settings = await getOrCreateAdminSettings(req);
+    settings.featureFlags = flags;
+    settings.markModified('featureFlags');
+    await settings.save();
+    await logAdminAction(req, 'feature_flags_update', { extra: { keys: Object.keys(flags) } });
+    sendResponse(res, settings.featureFlags, 'Feature flags sauvegardés');
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ABONNEMENTS — vue d'ensemble (plans, MRR estimé, essais)
+// ═══════════════════════════════════════════════════════════════════════════════
+const PLAN_ARPU = { basic: 2000, premium: 3500, business: 8000 };
+
+exports.getSubscriptionsOverview = asyncHandler(async (req, res) => {
+    const User = req.getModel('User');
+    const now = new Date();
+    const oneMonthAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+
+    const baseFilter = { status: { $nin: ['deleted', 'inactive'] } };
+    const [
+        totalUsers,
+        freeUsers,
+        basicUsers,
+        premiumUsers,
+        businessUsers,
+        trialActive,
+        trialExpired,
+        newFreeUsers,
+        canceledUsers,
+    ] = await Promise.all([
+        User.countDocuments(baseFilter),
+        User.countDocuments({ ...baseFilter, $or: [{ premiumPlan: 'free' }, { premiumPlan: null }, { premiumPlan: { $exists: false } }] }),
+        User.countDocuments({ ...baseFilter, premiumPlan: 'basic' }),
+        User.countDocuments({ ...baseFilter, premiumPlan: 'premium' }),
+        User.countDocuments({ ...baseFilter, premiumPlan: 'business' }),
+        User.countDocuments({ premiumPlan: 'premium', premiumUntil: { $gt: now } }),
+        User.countDocuments({ premiumPlan: 'premium', premiumUntil: { $lte: now } }),
+        User.countDocuments({ ...baseFilter, createdAt: { $gte: oneMonthAgo }, $or: [{ premiumPlan: 'free' }, { premiumPlan: null }] }),
+        User.countDocuments({ status: 'inactive' }),
+    ]);
+
+    const totalPaid = basicUsers + premiumUsers + businessUsers;
+    const basicMRR = basicUsers * PLAN_ARPU.basic;
+    const premiumMRR = premiumUsers * PLAN_ARPU.premium;
+    const businessMRR = businessUsers * PLAN_ARPU.business;
+    const totalMRR = basicMRR + premiumMRR + businessMRR;
+    const conversionRate = totalUsers > 0 ? Math.round((totalPaid / totalUsers) * 100) : 0;
+    const churnDenominator = totalPaid + canceledUsers;
+    const churnRate = churnDenominator > 0 ? Math.round((canceledUsers / churnDenominator) * 100) : 0;
+    const trialConversion = (trialExpired + premiumUsers) > 0
+        ? Math.round((premiumUsers / (trialExpired + premiumUsers)) * 100)
+        : 0;
+
+    // Tendance MRR estimée sur 12 mois : nombre d'abonnés payants créés jusqu'à
+    // la fin de chaque mois × tarif actuel.
+    let mrrTrend = [];
+    try {
+        const paidAgg = await User.aggregate([
+            { $match: { premiumPlan: { $in: ['basic', 'premium', 'business'] }, status: { $nin: ['deleted', 'inactive'] } } },
+            { $group: { _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } }, basic: { $sum: { $cond: [{ $eq: ['$premiumPlan', 'basic'] }, 1, 0] } }, premium: { $sum: { $cond: [{ $eq: ['$premiumPlan', 'premium'] }, 1, 0] } }, business: { $sum: { $cond: [{ $eq: ['$premiumPlan', 'business'] }, 1, 0] } } } },
+        ]);
+        let runningMRR = 0;
+        for (let i = 11; i >= 0; i--) {
+            const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+            const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+            const found = paidAgg.find(r => r._id === key);
+            if (found) runningMRR += (found.basic || 0) * PLAN_ARPU.basic + (found.premium || 0) * PLAN_ARPU.premium + (found.business || 0) * PLAN_ARPU.business;
+            const monthLabel = d.toLocaleDateString('fr-FR', { month: 'short' });
+            mrrTrend.push({ month: `${monthLabel} ${String(d.getFullYear()).slice(-2)}`, mrr: runningMRR });
+        }
+    } catch (e) { mrrTrend = []; }
+
+    sendResponse(res, {
+        totalMRR,
+        totalPaid,
+        conversionRate,
+        churnRate,
+        freeUsers,
+        basicUsers,
+        premiumUsers,
+        businessUsers,
+        basicMRR,
+        premiumMRR,
+        businessMRR,
+        basicConversion: totalUsers > 0 ? Math.round((basicUsers / totalUsers) * 100) : 0,
+        premiumConversion: totalUsers > 0 ? Math.round((premiumUsers / totalUsers) * 100) : 0,
+        businessConversion: totalUsers > 0 ? Math.round((businessUsers / totalUsers) * 100) : 0,
+        trials: {
+            new: newFreeUsers,
+            active: trialActive,
+            expired: trialExpired,
+            conversionRate: trialConversion,
+        },
+        mrrTrend,
+    }, 'Vue d\'ensemble des abonnements');
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// NOTIFICATIONS — statistiques (push / in-app)
+// ═══════════════════════════════════════════════════════════════════════════════
+exports.getNotificationStats = asyncHandler(async (req, res) => {
+    const AdminNotification = req.getModel('TrividaAdminNotification', AdminNotificationSchema);
+    const docs = await AdminNotification.find({}).sort({ createdAt: -1 }).limit(500).lean();
+
+    const total = docs.length;
+    const opened = docs.filter(d => d.read).length;
+    const byType = {};
+    const hourBuckets = { '08:00': 0, '13:00': 0, '18:00': 0, '22:00': 0 };
+    docs.forEach((d) => {
+        if (d.type) byType[d.type] = (byType[d.type] || 0) + 1;
+        const h = new Date(d.createdAt).getHours();
+        const bucket = h < 11 ? '08:00' : h < 16 ? '13:00' : h < 20 ? '18:00' : '22:00';
+        hourBuckets[bucket] = (hourBuckets[bucket] || 0) + 1;
+    });
+    const windows = {};
+    Object.keys(hourBuckets).forEach((k) => { windows[k] = { sent: hourBuckets[k] }; });
+
+    sendResponse(res, {
+        sent: total,
+        delivered: total,
+        opened,
+        openRate: total > 0 ? Math.round((opened / total) * 100) : 0,
+        errors: 0,
+        windows,
+        byType,
+        recentCampaigns: docs.slice(0, 10).map(d => ({
+            title: d.title,
+            type: d.type,
+            sent: 1,
+            openRate: d.read ? 100 : 0,
+            createdAt: d.createdAt,
+        })),
+    }, 'Statistiques de notifications');
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// INTEL — Growth, Decisions, Predictions (agrégats réels)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+exports.getIntelGrowth = asyncHandler(async (req, res) => {
+    const User = req.getModel('User');
+    const [badgesAgg, streakAgg, topStreaks] = await Promise.all([
+        User.aggregate([
+            { $match: { status: 'active' } },
+            { $unwind: '$badges' },
+            { $group: { _id: '$badges.id', count: { $sum: 1 } } },
+            { $sort: { count: -1 } },
+            { $limit: 12 },
+        ]),
+        User.aggregate([
+            { $match: { 'intelProfile.streak': { $gt: 0 }, status: 'active' } },
+            { $group: { _id: null, avg: { $avg: '$intelProfile.streak' }, count: { $sum: 1 } } },
+        ]),
+        User.find({ 'intelProfile.streak': { $gt: 0 }, status: 'active' })
+            .sort({ 'intelProfile.streak': -1 })
+            .limit(10)
+            .select('name intelProfile.streak')
+            .lean(),
+    ]);
+
+    let challengesCreated = 0, challengesCompleted = 0;
+    try {
+        const AnalyticsEventSchema = require('../../analytics/model/analyticsEvent.schema');
+        const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
+        [challengesCreated, challengesCompleted] = await Promise.all([
+            EventModel.countDocuments({ event: 'challenge_started' }),
+            EventModel.countDocuments({ event: 'challenge_completed' }),
+        ]);
+    } catch (e) { /* analytics pas encore alimenté */ }
+
+    sendResponse(res, {
+        challengesCreated,
+        challengesCompleted,
+        successRate: challengesCreated > 0 ? Math.round((challengesCompleted / challengesCreated) * 100) : 0,
+        avgStreak: Math.round(streakAgg[0]?.avg || 0),
+        badges: badgesAgg.map(b => ({ name: b._id, count: b.count })),
+        weeklyChallenges: [],
+        topStreaks: topStreaks.map(u => ({ name: u.name, streak: Number(u.intelProfile?.streak) || 0 })),
+    }, 'Growth Brain récupéré');
+});
+
+exports.getIntelDecisions = asyncHandler(async (req, res) => {
+    const User = req.getModel('User');
+    const [aiAgg, byPlanAgg, analyticsCount] = await Promise.all([
+        User.aggregate([
+            { $group: { _id: null, total: { $sum: '$aiRequestsToday' }, active: { $sum: { $cond: [{ $gt: ['$aiRequestsToday', 0] }, 1, 0] } }, quotaReached: { $sum: { $cond: [{ $gte: ['$aiRequestsToday', 5] }, 1, 0] } } } },
+        ]),
+        User.aggregate([
+            { $match: { status: 'active' } },
+            { $group: { _id: { $ifNull: ['$premiumPlan', 'free'] }, count: { $sum: 1 } } },
+        ]),
+        (() => {
+            try {
+                const AnalyticsEventSchema = require('../../analytics/model/analyticsEvent.schema');
+                const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
+                return EventModel.countDocuments({ event: 'ai_question_sent' });
+            } catch (e) { return 0; }
+        })(),
+    ]);
+
+    const planMap = {};
+    byPlanAgg.forEach(p => { planMap[p._id] = p.count; });
+    const ai = aiAgg[0] || { total: 0, active: 0, quotaReached: 0 };
+    const premium = planMap.premium || 0;
+    const business = planMap.business || 0;
+    const other = Object.entries(planMap).filter(([k]) => !['premium', 'business'].includes(k)).reduce((s, [, v]) => s + v, 0);
+
+    sendResponse(res, {
+        totalDecisions: ai.total,
+        avgResponseTime: '—',
+        errorRate: 0,
+        quotaUsed: Math.min(100, Math.round((ai.total / Math.max(1, ai.active) / 5) * 100)) || 0,
+        byPlan: { premium, business, other },
+        categories: [
+            { name: 'Puis-je acheter ?', percent: 0 },
+            { name: 'Puis-je économiser ?', percent: 0 },
+            { name: "Objectif d'épargne", percent: 0 },
+            { name: 'Dette', percent: 0 },
+            { name: 'Autres', percent: 100 },
+        ],
+        localAnalyses: 0,
+        serverAnalyses: analyticsCount,
+        totalAIRequests: ai.total,
+        activeAIUsers: ai.active,
+        quotaReachedUsers: ai.quotaReached,
+    }, 'Decision Engine récupéré');
+});
+
+exports.getIntelPredictions = asyncHandler(async (req, res) => {
+    const User = req.getModel('User');
+    const [profilesCount, goalsAgg, insightsCount] = await Promise.all([
+        User.countDocuments({ 'intelProfile.mainGoal': { $exists: true, $ne: null }, status: 'active' }),
+        User.aggregate([
+            { $match: { 'intelProfile.mainGoal': { $exists: true, $ne: null }, status: 'active' } },
+            { $group: { _id: '$intelProfile.mainGoal', count: { $sum: 1 } } },
+            { $sort: { count: -1 } },
+        ]),
+        (() => {
+            try {
+                const AnalyticsEventSchema = require('../../analytics/model/analyticsEvent.schema');
+                const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
+                return EventModel.countDocuments({ event: 'ai_question_sent' });
+            } catch (e) { return 0; }
+        })(),
+    ]);
+
+    sendResponse(res, {
+        totalPredictions: profilesCount,
+        insightsGenerated: insightsCount,
+        insightsRead: 0,
+        insightsIgnored: 0,
+        readRate: 0,
+        actedRate: 0,
+        ignoredRate: 0,
+        byType: goalsAgg.map(g => ({ type: g._id, count: g.count })),
+        localAnalyses: 0,
+        serverAnalyses: insightsCount,
+        maxActiveInsights: 3,
+        analysisPeriod: 30,
+        usersWithActiveInsights: profilesCount,
+    }, 'Predictive Engine récupéré');
 });

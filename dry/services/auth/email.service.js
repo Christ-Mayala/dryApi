@@ -174,6 +174,7 @@ class EmailService {
       subject: options.subject || 'Notification',
       html: options.html || '<p>Notification</p>',
       text: options.text,
+      ...(options.headers ? { headers: options.headers } : {}),
     };
 
     // Timeout de 10 secondes sur l'appel Resend API
@@ -230,6 +231,9 @@ class EmailService {
       subject: options.subject || 'Notification',
       htmlContent: options.html || '<p>Notification</p>',
       textContent: options.text,
+      // En-têtes anti-spam : List-Unsubscribe / List-Unsubscribe-Post
+      // (désinscription en un clic dans Gmail et Outlook).
+      ...(options.headers ? { headers: options.headers } : {}),
     };
 
     if (Array.isArray(options.attachments) && options.attachments.length) {
@@ -336,6 +340,7 @@ class EmailService {
         subject: options.subject || 'Notification',
         html: options.html || '<p>Notification</p>',
         text: options.text,
+        ...(options.headers ? { headers: options.headers } : {}),
       };
 
       let transporter = this.transporter;

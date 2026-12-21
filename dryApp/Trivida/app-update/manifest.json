@@ -2,6 +2,7 @@
   "latest": "1.2.6",
   "minimum": "1.1.1",
   "force": true,
+  "message": "",
   "changelog": [
     "Ajout rapide : montants saisis avec espace ou virgule acceptés",
     "Objectif d'épargne journalier calculé sur les dépenses hors épargne",
