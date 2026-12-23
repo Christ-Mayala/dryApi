@@ -11,14 +11,14 @@ npm start
 ```
 
 ## 3. Les endpoints FreeLLM disponibles
-Toutes les routes sont sur : `/api/v1/freellm`
+Les routes sont sur `/v1` (proxy OpenAI) et `/api` (routes applicatives)
 
-- GET `/api/v1/freellm/v1/models` → Liste des modèles
-- POST `/api/v1/freellm/v1/chat/completions` → Appel OpenAI-compatible
-- GET/POST `/api/v1/freellm/keys` → Gestion des clés API
-- GET/PUT `/api/v1/freellm/fallback` → Configuration de la chaîne de secours
-- GET `/api/v1/freellm/analytics/...` → Analytics
+- GET `/v1/models` → Liste des modèles
+- POST `/v1/chat/completions` → Appel OpenAI-compatible
+- GET/POST `/api/keys` → Gestion des clés API
+- GET/PUT `/api/fallback` → Configuration de la chaîne de secours
+- GET `/api/analytics/...` → Analytics
 
 ## 4. Adapter le frontend (freellmapi/client)
 Mettez à jour le fichier `d:\Alvine\freellmapi\client\src\lib\api.ts` pour pointer vers :
-`http://localhost:5000/api/v1/freellm`
+`http://localhost:5000`
