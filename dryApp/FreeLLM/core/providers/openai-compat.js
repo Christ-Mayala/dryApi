@@ -162,13 +162,10 @@ function normalizeChoices(data) {
         .map(seg => (typeof seg === 'string' ? seg : (seg.text ?? '')))
         .join('');
     }
-    const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
-    if (!hasToolCalls && (msg.content === '' || msg.content === null || msg.content === undefined)) {
-      const fold = (typeof msg.reasoning_content === 'string' && msg.reasoning_content.length > 0)
-        ? msg.reasoning_content
-        : (typeof msg.reasoning === 'string' && msg.reasoning.length > 0 ? msg.reasoning : null);
-      if (fold !== null) msg.content = fold;
-    }
+    // Ne PAS recopier le raisonnement interne (reasoning_content / reasoning)
+    // dans content : sans réponse finale, le message reste vide et le proxy
+    // bascule vers un autre fournisseur au lieu d'afficher le raisonnement.
+    if (msg.content === null || msg.content === undefined) msg.content = '';
   }
 }
 
