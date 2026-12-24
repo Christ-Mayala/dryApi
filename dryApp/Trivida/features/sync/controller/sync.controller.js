@@ -27,6 +27,7 @@ const StockSchema           = require('../../stock/model/stock.schema');
 const ProductCatalogSchema  = require('../../productCatalog/model/productCatalog.schema');
 const BusinessProfileSchema = require('../../businessProfile/model/businessProfile.schema');
 const RecurringFlowSchema  = require('../../recurringFlow/model/recurringFlow.schema');
+const IntelNoteSchema       = require('../../note/model/intelNote.schema');
 
 // Map nom d'entité → schéma
 const SCHEMA_MAP = {
@@ -41,6 +42,7 @@ const SCHEMA_MAP = {
     product_catalog:  { modelName: 'TrividaProductCatalog',   schema: ProductCatalogSchema },
     business_profile: { modelName: 'TrividaBusinessProfile',  schema: BusinessProfileSchema },
     recurring_flow:   { modelName: 'TrividaRecurringFlow',    schema: RecurringFlowSchema },
+    intel_note:       { modelName: 'TrividaIntelNote',        schema: IntelNoteSchema },
 };
 
 exports.SCHEMA_MAP = SCHEMA_MAP;
@@ -498,6 +500,40 @@ exports.push = asyncHandler(async (req, res) => {
                     );
                     results.push({ entity, localId, serverId: created._id, status: 'created' });
                     continue;
+                }
+
+                // Notes/rappels Intel : règle de conflit déterministe quand deux
+                // appareils modifient la même note hors ligne. L'horodatage de
+                // modification client (clientUpdatedAt) le plus récent gagne ;
+                // à égalité, le deviceId le plus grand gagne. Le client perdant
+                // reçoit la version gagnante et l'applique en local.
+                if (entity === 'intel_note') {
+                    const incomingTs = dataWithUser.clientUpdatedAt == null ? null : Number(dataWithUser.clientUpdatedAt);
+                    const existingTs = existing.clientUpdatedAt == null ? null : Number(existing.clientUpdatedAt);
+                    if (incomingTs != null && existingTs != null && Number.isFinite(incomingTs) && Number.isFinite(existingTs)) {
+                        const incomingDevice = String(dataWithUser.deviceId || '');
+                        const existingDevice = String(existing.deviceId || '');
+                        const incomingWins = incomingTs > existingTs || (incomingTs === existingTs && incomingDevice > existingDevice);
+                        if (!incomingWins) {
+                            results.push({
+                                entity,
+                                localId,
+                                serverId: existing._id,
+                                status: 'conflict_server_wins',
+                                serverData: {
+                                    localId: existing.localId,
+                                    kind: existing.kind,
+                                    title: existing.title,
+                                    content: existing.content ?? '',
+                                    remindAt: existing.remindAt || null,
+                                    status: existing.status || 'active',
+                                    createdAt: existing.createdAt,
+                                    updatedAt: existing.updatedAt,
+                                },
+                            });
+                            continue;
+                        }
+                    }
                 }
 
                 const updated = await Model.findOneAndUpdate(

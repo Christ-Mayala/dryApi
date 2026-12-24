@@ -135,8 +135,10 @@ async function seedFreeLLM(ModelsModel, FallbackConfigModel, SettingsModel, Syst
 
       // Kilo (modèles `:free` accessibles sans clé, 200 req/h/IP)
       ['kilo', 'kilo-auto/free', 'Kilo Auto (free)', 15, 8, 'Frontier', null, null, null, null, '~2-3M (200/hr)', 262144, true],
-      ['kilo', 'nvidia/nemotron-3-super-120b-a12b:free', 'Nemotron 3 Super 120B (Kilo)', 22, 9, 'Frontier', null, null, null, null, '~2-3M (200/hr)', 262144, true],
-      ['kilo', 'poolside/laguna-s-2.1:free', 'Laguna S 2.1 (Kilo, free)', 24, 9, 'Large', null, null, null, null, '~2-3M (200/hr)', 131072, true],
+      // Retirés le 2026-12-24 : 404 permanents côté Kilo Gateway (11 requêtes
+      // en échec sur 37). Voir DEVELOPMENT_LOG.md.
+      // ['kilo', 'nvidia/nemotron-3-super-120b-a12b:free', ...]  → 404
+      // ['kilo', 'poolside/laguna-s-2.1:free', ...]              → 404
 
       // OVHcloud AI Endpoints (tier anonyme : aucune clé, 2 req/min, hébergé en France)
       // En fin de chaîne (speedRank 12) : le quota anonyme est trop bas pour du

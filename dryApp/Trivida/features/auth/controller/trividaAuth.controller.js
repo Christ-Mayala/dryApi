@@ -117,6 +117,16 @@ exports.deleteMe = asyncHandler(async (req, res) => {
         console.error('[DeleteAccount] Erreur suppression analytics:', error.message);
     }
 
+    // Les conversations IA sont privées au compte et ne font pas partie des
+    // entités financières synchronisées. Elles doivent aussi être effacées.
+    try {
+        const AIConversationSchema = require('../../ai/model/aiConversation.schema');
+        const AIConversation = req.getModel('TrividaAIConversation', AIConversationSchema);
+        await AIConversation.deleteMany({ userId });
+    } catch (error) {
+        console.error('[DeleteAccount] Erreur suppression conversations IA:', error.message);
+    }
+
     await User.findByIdAndDelete(userId);
 
     sendResponse(res, null, 'Compte supprimé définitivement');
