@@ -369,20 +369,26 @@ exports.getUserById = asyncHandler(async (req, res) => {
             const count = await Model.countDocuments({ ...(entity.filter || { userId: req.params.id }) });
             return [entity.name, count];
         } catch (e) {
-            return [entity.name, 0];
+            // Erreur de mesure → null (« n/d » côté admin), jamais un 0 factice.
+            return [entity.name, null];
         }
     }));
     counts.forEach(([name, count]) => { stats[name] = count; });
 
-    // Scans de reçus de l'utilisateur (événements analytics anonymisés)
+    // Scans de reçus de l'utilisateur (événements analytics anonymisés).
+    // Si la collection d'événements est vide globalement, le pipeline n'est pas
+    // instrumenté → null (« n/d » côté admin) plutôt qu'un 0 factice.
     try {
         const AnalyticsEventSchema = require('../../analytics/model/analyticsEvent.schema');
         const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
-        stats.receiptScans = await EventModel.countDocuments({
-            userId: req.params.id,
-            event: { $in: ['receipt_scanned', 'receipt_scan', 'scan_receipt'] },
-        });
-    } catch (e) { stats.receiptScans = 0; }
+        const totalEvents = await EventModel.countDocuments({});
+        stats.receiptScans = totalEvents === 0
+            ? null
+            : await EventModel.countDocuments({
+                userId: req.params.id,
+                event: { $in: ['receipt_scanned', 'receipt_scan', 'scan_receipt'] },
+            });
+    } catch (e) { stats.receiptScans = null; }
 
     // Détails récents utiles à l'admin : dernières transactions + objectifs d'épargne.
     let recentTransactions = [];
@@ -404,13 +410,24 @@ exports.getUserById = asyncHandler(async (req, res) => {
             .lean();
     } catch (e) { savingsGoals = []; }
 
+    // Quota IA quotidien : source unique = settings admin (même valeur que /settings).
+    // Exposé pour éviter un « / 5 » codé en dur côté admin.
+    let aiQuotaPerDay = null;
+    try {
+        const AdminSettings = req.getModel('TrividaAdminSettings', AdminSettingsSchema);
+        const settings = await AdminSettings.findOne();
+        aiQuotaPerDay = settings?.aiQuotaPerDay ?? null;
+    } catch (e) { aiQuotaPerDay = null; }
+
     // Profil complet (préférences, badges, stats Intel, appareils) : l'admin voit tout
     // sauf les secrets (mot de passe, tokens, clé API en clair).
     const profile = {
+        aiQuotaPerDay,
         preferences: {
             country: user.preferences?.country || null,
             currency: user.preferences?.currency || 'XAF',
-            monthlyBudget: user.preferences?.monthlyBudget || 0,
+            // null = jamais configuré (« — » côté admin), pas un budget à 0.
+            monthlyBudget: user.preferences?.monthlyBudget ?? null,
             language: user.preferences?.language || 'fr',
             theme: user.preferences?.theme || 'auto',
             notifications: user.preferences?.notifications !== false,
@@ -434,6 +451,52 @@ exports.getUserById = asyncHandler(async (req, res) => {
     };
     
     sendResponse(res, { ...user, profile, recentTransactions, savingsGoals, activityStats: stats }, 'Détail utilisateur récupéré');
+});
+
+/**
+ * GET /admin/users/:id/transactions — liste COMPLETE paginée des transactions
+ * (getUserById ne renvoie que les 10 dernières).
+ * Query : page (défaut 1), limit (défaut 50, plafond 200), type (filtre optionnel).
+ * Erreur de mesure → items null (« n/d » côté admin), jamais [] qui
+ * signifierait « 0 transaction ».
+ */
+exports.getUserTransactions = asyncHandler(async (req, res) => {
+    const User = req.getModel('User');
+    const user = await User.findById(req.params.id).select('_id').lean();
+    if (!user) {
+        throw httpError('Utilisateur introuvable', 404);
+    }
+
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(200, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
+
+    const filter = { userId: req.params.id, deleted: { $ne: true } };
+    if (req.query.type) filter.type = req.query.type;
+
+    let items = null;
+    let total = null;
+    try {
+        const TxModel = req.getModel('TrividaTransaction', TransactionSchema);
+        total = await TxModel.countDocuments(filter);
+        items = await TxModel.find(filter)
+            .sort({ date: -1, _id: -1 })
+            .skip((page - 1) * limit)
+            .limit(limit)
+            .select('type category amount date description moduleType isBusiness linkedId localId deviceId createdAt')
+            .lean();
+    } catch (e) {
+        items = null;
+        total = null;
+    }
+
+    const pagination = {
+        page,
+        limit,
+        total,
+        pages: total === null ? null : Math.ceil(total / limit),
+    };
+
+    sendResponse(res, { items, pagination }, 'Transactions récupérées');
 });
 
 /**
@@ -756,6 +819,14 @@ exports.getSyncStats = asyncHandler(async (req, res) => {
 exports.getAIStats = asyncHandler(async (req, res) => {
     const User = req.getModel('User');
     
+    // Quota réel : réglage admin (settings.aiQuotaPerDay), sinon 3 (défaut backend).
+    let quotaLimit = 3;
+    try {
+        const AdminSettings = req.getModel('TrividaAdminSettings', AdminSettingsSchema);
+        const settings = await AdminSettings.findOne({}).lean();
+        quotaLimit = settings?.aiQuotaPerDay || 3;
+    } catch (e) { /* settings indisponible → défaut */ }
+
     const [
         totalAIRequestsToday,
         usersWithAIRequests,
@@ -767,15 +838,15 @@ exports.getAIStats = asyncHandler(async (req, res) => {
         ]).then(r => r[0]?.total || 0),
         // Users qui ont fait au moins 1 requête IA aujourd'hui
         User.countDocuments({ aiRequestsToday: { $gt: 0 } }),
-        // Users qui ont atteint le quota (5/jour par défaut)
-        User.countDocuments({ aiRequestsToday: { $gte: 5 } }),
+        // Users qui ont atteint le quota du jour
+        User.countDocuments({ aiRequestsToday: { $gte: quotaLimit } }),
     ]);
     
     sendResponse(res, {
         totalAIRequestsToday,
         usersWithAIRequests,
         usersQuotaReached,
-        quotaLimit: 5,
+        quotaLimit,
     }, 'Statistiques IA');
 });
 
@@ -1663,12 +1734,18 @@ exports.sendMessage = asyncHandler(async (req, res) => {
             });
         }
         
-        const result = {
-            total: 1,
-            email: { sent: emailResult?.success ? 1 : 0, failed: emailResult?.success ? 0 : 1 },
-            whatsapp: { sent: whatsappResult?.success ? 1 : 0, failed: whatsappResult?.success ? 0 : 1 },
-            sms: { sent: smsResult?.success ? 1 : 0, failed: smsResult?.success ? 0 : 1 },
-        };
+        // Seuls les canaux RÉELLEMENT tentés sont comptés : un canal non
+        // tenté (désactivé, pas de téléphone…) n'est ni « envoyé » ni « échec ».
+        const result = { total: 1 };
+        if (emailResult) {
+            result.email = { sent: emailResult.success ? 1 : 0, failed: emailResult.success ? 0 : 1 };
+        }
+        if (whatsappResult) {
+            result.whatsapp = { sent: whatsappResult.success ? 1 : 0, failed: whatsappResult.success ? 0 : 1 };
+        }
+        if (smsResult) {
+            result.sms = { sent: smsResult.success ? 1 : 0, failed: smsResult.success ? 0 : 1 };
+        }
         
         results.push({
             user: { name: user.name, email: user.email },
@@ -1879,23 +1956,86 @@ exports.getIntelOverview = asyncHandler(async (req, res) => {
     const totalActive = await User.countDocuments({ status: 'active' });
     const profilesCompletionRate = totalActive > 0 ? Math.round((profilesCompleted / totalActive) * 100) : 0;
     
-    // Compter les entités intel
+    // Usage réel des moteurs Intel : les événements analytics sont la seule
+    // source de vérité. Aucune valeur n'est estimée par un coefficient
+    // arbitraire (l'ancien code faisait insights = décisions × 0.3 et
+    // prédictions = décisions × 0.15, ce qui affichait des chiffres inventés).
     let decisionsAnalyzed = 0, predictionsMade = 0, insightsGenerated = 0, challengesActive = 0;
+    let lifeosEngagement = 0, decisionEngagement = 0, predictiveEngagement = 0, growthEngagement = 0;
+
+    // Chaque indicateur dit s'il repose sur une mesure réelle. L'admin affiche
+    // « Non instrumenté » quand c'est false, au lieu d'un 0 trompeur.
+    const dataAvailability = {
+        decisionsAnalyzed: false,
+        insightsGenerated: false,
+        predictionsMade: false,
+        challengesActive: false,
+        lifeosEngagement: false,
+        decisionEngagement: false,
+        predictiveEngagement: false,
+        growthEngagement: false,
+    };
+
     try {
-        let TxModel;
-        try { TxModel = req.getModel('TrividaTransaction', TransactionSchema); } catch (e) { TxModel = null; }
-        if (TxModel) {
-            decisionsAnalyzed = await TxModel.countDocuments({
-                createdAt: { $gte: oneMonthAgo },
-                deleted: { $ne: true },
-            });
-            insightsGenerated = Math.floor(decisionsAnalyzed * 0.3);
-            predictionsMade = Math.floor(decisionsAnalyzed * 0.15);
-        }
-    } catch (e) { /* fallback */ }
-    
+        const AnalyticsEventSchema = require('../../analytics/model/analyticsEvent.schema');
+        const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
+
+        const countEvents = (event) => EventModel.countDocuments({ event, date: { $gte: oneMonthAgo } });
+        const distinctUsers = async (event) => {
+            const rows = await EventModel.aggregate([
+                { $match: { event, date: { $gte: oneMonthAgo } } },
+                { $group: { _id: '$userId' } },
+                { $count: 'users' },
+            ]);
+            return rows[0]?.users || 0;
+        };
+
+        const [
+            aiQuestions,
+            challengeStarted,
+            aiUsers,
+            challengeUsers,
+            lifeosUsers,
+        ] = await Promise.all([
+            countEvents('ai_question_sent'),
+            countEvents('challenge_started'),
+            distinctUsers('ai_question_sent'),
+            distinctUsers('challenge_started'),
+            distinctUsers('lifeos_opened'),
+        ]);
+
+        const pct = (n) => (totalActive > 0 ? Math.round((n / totalActive) * 100) : 0);
+
+        // Tant qu'aucun événement n'a jamais été reçu, on ne peut pas distinguer
+        // « le moteur n'est pas utilisé » de « le mobile n'émet rien » : les
+        // indicateurs sont marqués non instrumentés au lieu d'afficher un 0
+        // présenté comme une mesure.
+        const anyEvents = aiQuestions + challengeStarted + lifeosUsers;
+        const measured = anyEvents > 0;
+
+        decisionsAnalyzed = aiQuestions;
+        dataAvailability.decisionsAnalyzed = measured;
+
+        challengesActive = challengeUsers;
+        dataAvailability.challengesActive = measured;
+
+        lifeosEngagement = pct(lifeosUsers);
+        dataAvailability.lifeosEngagement = measured;
+
+        decisionEngagement = pct(aiUsers);
+        dataAvailability.decisionEngagement = measured;
+
+        growthEngagement = pct(challengeUsers);
+        dataAvailability.growthEngagement = measured;
+
+        // insightsGenerated / predictionsMade / predictiveEngagement restent à 0 :
+        // le mobile n'émet encore aucun événement pour ces moteurs. Les estimer
+        // serait mentir sur la donnée.
+    } catch (e) { /* analytics non disponible : indicateurs non instrumentés */ }
+
     sendResponse(res, {
         activeIntelUsers: intelUsers,
+        activeUsers: totalActive,
         profilesCompleted,
         profilesCompletionRate,
         avgHealthScore: avgHealth,
@@ -1904,10 +2044,11 @@ exports.getIntelOverview = asyncHandler(async (req, res) => {
         predictionsMade,
         insightsGenerated,
         challengesActive,
-        lifeosEngagement: totalActive > 0 ? Math.round((intelUsers / totalActive) * 100) : 0,
-        decisionEngagement: 0,
-        predictiveEngagement: 0,
-        growthEngagement: 0,
+        lifeosEngagement,
+        decisionEngagement,
+        predictiveEngagement,
+        growthEngagement,
+        dataAvailability,
     }, 'Intel overview récupéré');
 });
 
@@ -2005,13 +2146,24 @@ exports.getIntelHealth = asyncHandler(async (req, res) => {
         'intelProfile.healthScore': { $gt: 0 },
     });
     
+    // healthScoreBreakdown n'existe ni dans le schéma ni dans aucune écriture :
+    // on renvoie null (affiché « n/d ») plutôt qu'un 0 qui simule une mesure.
+    const breakdownAvailable = false;
+
     sendResponse(res, {
-        avgScore: Math.round(stats.avgScore),
+        avgScore: stats.total > 0 ? Math.round(stats.avgScore) : null,
         totalScored: stats.total,
-        avgSavings: Math.round(stats.avgSavings || 0),
-        avgBudget: Math.round(stats.avgBudget || 0),
-        avgDebts: Math.round(stats.avgDebts || 0),
-        avgRegularity: Math.round(stats.avgRegularity || 0),
+        avgSavings: null,
+        avgBudget: null,
+        avgDebts: null,
+        avgRegularity: null,
+        instrumented: {
+            breakdown: breakdownAvailable,
+            weeklyTrend: false,
+            byCity: false,
+            topImproving: false,
+            topDeclining: false,
+        },
         improving,
         declining,
         distribution: distributionData,
@@ -2304,12 +2456,28 @@ exports.updateFeatureFlags = asyncHandler(async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════════
 // ABONNEMENTS — vue d'ensemble (plans, MRR estimé, essais)
 // ═══════════════════════════════════════════════════════════════════════════════
-const PLAN_ARPU = { basic: 2000, premium: 3500, business: 8000 };
+// Tarifs de référence. Basic/premium sont lus dans settings.planPrices — la
+// même source que la page Revenus — pour que les deux pages affichent toujours
+// les mêmes prix. Business n'a pas de champ settings : il garde ce défaut.
+const FALLBACK_ARPU = { basic: 2000, premium: 3500, business: 8000 };
 
 exports.getSubscriptionsOverview = asyncHandler(async (req, res) => {
     const User = req.getModel('User');
     const now = new Date();
     const oneMonthAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+
+    let arpu = { ...FALLBACK_ARPU };
+    try {
+        const AdminSettings = req.getModel('TrividaAdminSettings', AdminSettingsSchema);
+        const settings = await AdminSettings.findOne({}).lean();
+        if (settings?.planPrices) {
+            arpu = {
+                basic: settings.planPrices.basic || FALLBACK_ARPU.basic,
+                premium: settings.planPrices.premium || FALLBACK_ARPU.premium,
+                business: FALLBACK_ARPU.business,
+            };
+        }
+    } catch (e) { /* settings indisponible → défaut */ }
 
     const baseFilter = { status: { $nin: ['deleted', 'inactive'] } };
     const [
@@ -2335,9 +2503,9 @@ exports.getSubscriptionsOverview = asyncHandler(async (req, res) => {
     ]);
 
     const totalPaid = basicUsers + premiumUsers + businessUsers;
-    const basicMRR = basicUsers * PLAN_ARPU.basic;
-    const premiumMRR = premiumUsers * PLAN_ARPU.premium;
-    const businessMRR = businessUsers * PLAN_ARPU.business;
+    const basicMRR = basicUsers * arpu.basic;
+    const premiumMRR = premiumUsers * arpu.premium;
+    const businessMRR = businessUsers * arpu.business;
     const totalMRR = basicMRR + premiumMRR + businessMRR;
     const conversionRate = totalUsers > 0 ? Math.round((totalPaid / totalUsers) * 100) : 0;
     const churnDenominator = totalPaid + canceledUsers;
@@ -2359,7 +2527,7 @@ exports.getSubscriptionsOverview = asyncHandler(async (req, res) => {
             const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
             const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
             const found = paidAgg.find(r => r._id === key);
-            if (found) runningMRR += (found.basic || 0) * PLAN_ARPU.basic + (found.premium || 0) * PLAN_ARPU.premium + (found.business || 0) * PLAN_ARPU.business;
+            if (found) runningMRR += (found.basic || 0) * arpu.basic + (found.premium || 0) * arpu.premium + (found.business || 0) * arpu.business;
             const monthLabel = d.toLocaleDateString('fr-FR', { month: 'short' });
             mrrTrend.push({ month: `${monthLabel} ${String(d.getFullYear()).slice(-2)}`, mrr: runningMRR });
         }
@@ -2386,6 +2554,7 @@ exports.getSubscriptionsOverview = asyncHandler(async (req, res) => {
             expired: trialExpired,
             conversionRate: trialConversion,
         },
+        arpu,
         mrrTrend,
     }, 'Vue d\'ensemble des abonnements');
 });
@@ -2412,16 +2581,18 @@ exports.getNotificationStats = asyncHandler(async (req, res) => {
 
     sendResponse(res, {
         sent: total,
-        delivered: total,
+        // Aucun suivi de délivrabilité réel : on ne fabrique pas de chiffre.
+        delivered: null,
         opened,
         openRate: total > 0 ? Math.round((opened / total) * 100) : 0,
-        errors: 0,
+        errors: null,
         windows,
         byType,
+        dataAvailability: { delivered: false, errors: false, recentCampaignsSent: false },
         recentCampaigns: docs.slice(0, 10).map(d => ({
             title: d.title,
             type: d.type,
-            sent: 1,
+            sent: null,
             openRate: d.read ? 100 : 0,
             createdAt: d.createdAt,
         })),
@@ -2453,7 +2624,7 @@ exports.getIntelGrowth = asyncHandler(async (req, res) => {
             .lean(),
     ]);
 
-    let challengesCreated = 0, challengesCompleted = 0;
+    let challengesCreated = 0, challengesCompleted = 0, challengeEventsSeen = false;
     try {
         const AnalyticsEventSchema = require('../../analytics/model/analyticsEvent.schema');
         const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
@@ -2461,16 +2632,21 @@ exports.getIntelGrowth = asyncHandler(async (req, res) => {
             EventModel.countDocuments({ event: 'challenge_started' }),
             EventModel.countDocuments({ event: 'challenge_completed' }),
         ]);
+        challengeEventsSeen = (challengesCreated + challengesCompleted) > 0;
     } catch (e) { /* analytics pas encore alimenté */ }
 
     sendResponse(res, {
-        challengesCreated,
-        challengesCompleted,
-        successRate: challengesCreated > 0 ? Math.round((challengesCompleted / challengesCreated) * 100) : 0,
+        challengesCreated: challengeEventsSeen ? challengesCreated : null,
+        challengesCompleted: challengeEventsSeen ? challengesCompleted : null,
+        successRate: challengeEventsSeen && challengesCreated > 0 ? Math.round((challengesCompleted / challengesCreated) * 100) : null,
         avgStreak: Math.round(streakAgg[0]?.avg || 0),
-        badges: badgesAgg.map(b => ({ name: b._id, count: b.count })),
+        badges: badgesAgg.map(b => ({ name: b._id, count: b.count })).filter(b => b.name),
         weeklyChallenges: [],
         topStreaks: topStreaks.map(u => ({ name: u.name, streak: Number(u.intelProfile?.streak) || 0 })),
+        instrumented: {
+            challenges: challengeEventsSeen,
+            weeklyChallenges: false,
+        },
     }, 'Growth Brain récupéré');
 });
 
@@ -2506,18 +2682,22 @@ exports.getIntelDecisions = asyncHandler(async (req, res) => {
         errorRate: 0,
         quotaUsed: Math.min(100, Math.round((ai.total / Math.max(1, ai.active) / 5) * 100)) || 0,
         byPlan: { premium, business, other },
-        categories: [
-            { name: 'Puis-je acheter ?', percent: 0 },
-            { name: 'Puis-je économiser ?', percent: 0 },
-            { name: "Objectif d'épargne", percent: 0 },
-            { name: 'Dette', percent: 0 },
-            { name: 'Autres', percent: 100 },
-        ],
-        localAnalyses: 0,
+        // Aucune instrumentation de la catégorie des décisions n'existe côté
+        // mobile : renvoyer une liste vide plutôt qu'une répartition inventée.
+        categories: [],
+        // Aucun compteur local n'est mesuré : null plutôt qu'un 0 inventé.
+        localAnalyses: null,
         serverAnalyses: analyticsCount,
         totalAIRequests: ai.total,
         activeAIUsers: ai.active,
         quotaReachedUsers: ai.quotaReached,
+        instrumented: {
+            categories: false,
+            avgResponseTime: false,
+            errorRate: false,
+            localAnalyses: false,
+            serverAnalyses: analyticsCount > 0,
+        },
     }, 'Decision Engine récupéré');
 });
 
@@ -2541,17 +2721,28 @@ exports.getIntelPredictions = asyncHandler(async (req, res) => {
 
     sendResponse(res, {
         totalPredictions: profilesCount,
+        // Compteur d'événements `ai_question_sent` : ce n'est pas un compteur
+        // d'insights — marqué non instrumenté tant qu'aucun événement n'arrive.
         insightsGenerated: insightsCount,
         insightsRead: 0,
         insightsIgnored: 0,
         readRate: 0,
         actedRate: 0,
         ignoredRate: 0,
-        byType: goalsAgg.map(g => ({ type: g._id, count: g.count })),
-        localAnalyses: 0,
+        byType: goalsAgg.map(g => ({ type: g._id, count: g.count })).filter(g => g.type),
+        localAnalyses: null,
         serverAnalyses: insightsCount,
         maxActiveInsights: 3,
         analysisPeriod: 30,
         usersWithActiveInsights: profilesCount,
+        // Les taux d'engagement supposent des événements « insight lu / ignoré »
+        // qui n'existent pas encore : marqués non instrumentés.
+        instrumented: {
+            readRate: false,
+            actedRate: false,
+            ignoredRate: false,
+            insightsGenerated: insightsCount > 0,
+            localAnalyses: false,
+        },
     }, 'Predictive Engine récupéré');
 });

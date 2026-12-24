@@ -129,6 +129,8 @@ exports.getRetention = asyncHandler(async (req, res) => {
   requireAdmin(req);
   const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
   const User = req.getModel('User');
+  const TransactionSchema = require('../../transaction/model/transaction.schema');
+  const SavingsGoalSchema = require('../../savings/model/savingsGoal.schema');
   
   const days = Math.min(90, Math.max(7, parseInt(req.query.days) || 30));
   const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
@@ -136,40 +138,68 @@ exports.getRetention = asyncHandler(async (req, res) => {
   // Utilisateurs inscrits pendant la période
   const newUsers = await User.countDocuments({ createdAt: { $gte: since } });
   
-  // Rétention D1 : utilisateurs qui reviennent le lendemain
+  // Rétention D1 : utilisateurs qui reviennent le lendemain (événements mobiles)
   const retentionD1 = await _calcRetention(EventModel, since, 1);
   const retentionD3 = await _calcRetention(EventModel, since, 3);
   const retentionD7 = await _calcRetention(EventModel, since, 7);
   const retentionD30 = await _calcRetention(EventModel, since, 30);
   
-  // DAU/WAU/MAU
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const weekAgo = new Date(today.getTime() - 7 * 24 * 60 * 60 * 1000);
   const monthAgo = new Date(today.getTime() - 30 * 24 * 60 * 60 * 1000);
   
-  const [dau, wau, mau, firstTransaction, firstSavingGoal, day7Returns] = await Promise.all([
-    EventModel.distinct('userId', { date: { $gte: today } }).then(ids => ids.length),
-    EventModel.distinct('userId', { date: { $gte: weekAgo } }).then(ids => ids.length),
-    EventModel.distinct('userId', { date: { $gte: monthAgo } }).then(ids => ids.length),
-    EventModel.countDocuments({ event: 'first_transaction', date: { $gte: since } }),
-    EventModel.countDocuments({ event: 'first_saving_goal', date: { $gte: since } }),
-    EventModel.distinct('userId', { event: 'week_return', 'props.period': 'D7', date: { $gte: since } }).then(ids => ids.length),
+  // ── Engagement réel : lastLogin est écrit à chaque connexion mobile.
+  // Les événements analytics étant la seule autre source, ils sont comptés à
+  // part et signalés (eventsTotal = 0 ⇒ aucun événement reçu ⇒ non instrumenté).
+  const [dau, wau, mau, eventsTotal, firstTransaction, firstSavingGoal, day7Returns] = await Promise.all([
+    User.countDocuments({ lastLogin: { $gte: today } }),
+    User.countDocuments({ lastLogin: { $gte: weekAgo } }),
+    User.countDocuments({ lastLogin: { $gte: monthAgo } }),
+    EventModel.countDocuments({}),
+    // Funnel réel : les collections métier existent côté serveur.
+    req.getModel('TrividaTransaction', TransactionSchema)
+      .distinct('userId', { createdAt: { $gte: since }, deleted: { $ne: true } })
+      .then(ids => ids.length),
+    req.getModel('TrividaSavingsGoal', SavingsGoalSchema)
+      .distinct('userId', { createdAt: { $gte: since }, deleted: { $ne: true } })
+      .then(ids => ids.length),
+    // Retour J+7 réel : inscrit pendant la période ET reconnecté ≥ 7 jours après.
+    User.aggregate([
+      { $match: { createdAt: { $gte: since }, lastLogin: { $ne: null } } },
+      { $match: { $expr: { $gte: ['$lastLogin', { $add: ['$createdAt', 7 * 24 * 60 * 60 * 1000] }] } } },
+      { $count: 'n' },
+    ]).then(rows => rows[0]?.n || 0),
   ]);
+  
+  const hasEvents = eventsTotal > 0;
   
   sendResponse(res, {
     period: `${days} jours`,
     newUsers,
     // Format lisible par le panel admin (majuscules) + alias minuscules.
     retention: { D1: retentionD1, D3: retentionD3, D7: retentionD7, D30: retentionD30, d1: retentionD1, d3: retentionD3, d7: retentionD7, d30: retentionD30 },
+    // Vraies connexions (lastLogin), pas des compteurs d'événements vides.
     engagement: { DAU: dau, WAU: wau, MAU: mau },
+    engagementSource: 'lastLogin',
     dau: { wau, mau },
     funnel: {
       totalUsers: newUsers,
       firstTransaction,
       firstSavingGoal,
       day7Returns,
+      // Les étapes suivantes dépendent des événements mobiles.
+      appOpen: hasEvents ? await EventModel.distinct('userId', { event: 'app_open', date: { $gte: since } }).then(ids => ids.length) : 0,
+      instrumented: hasEvents,
     },
+    // false ⇒ le panel affiche « Non instrumenté » au lieu d'un 0 trompeur.
+    instrumented: {
+      retention: hasEvents,
+      funnelEvents: hasEvents,
+      engagement: true,
+      funnelCollections: true,
+    },
+    eventsTotal,
     dauWauRatio: wau > 0 ? Math.round((dau / wau) * 100) : 0,
     wauMauRatio: mau > 0 ? Math.round((wau / mau) * 100) : 0,
   }, 'Métriques de rétention');
@@ -210,26 +240,66 @@ exports.getEvents = asyncHandler(async (req, res) => {
 exports.getBusinessMetrics = asyncHandler(async (req, res) => {
   requireAdmin(req);
   const EventModel = req.getModel('TrividaAnalyticsEvent', AnalyticsEventSchema);
+  const TransactionSchema = require('../../transaction/model/transaction.schema');
+  const SavingsGoalSchema = require('../../savings/model/savingsGoal.schema');
   
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const weekAgo = new Date(today.getTime() - 7 * 24 * 60 * 60 * 1000);
   const monthAgo = new Date(today.getTime() - 30 * 24 * 60 * 60 * 1000);
   
-  const [transactionsToday, transactionsWeek, transactionsMonth, goalsCompleted, lifeOsVisits, aiQuestions] = await Promise.all([
-    EventModel.countDocuments({ event: 'transaction_created', date: { $gte: today } }),
-    EventModel.countDocuments({ event: 'transaction_created', date: { $gte: weekAgo } }),
-    EventModel.countDocuments({ event: 'transaction_created', date: { $gte: monthAgo } }),
-    EventModel.countDocuments({ event: 'goal_completed', date: { $gte: monthAgo } }),
-    EventModel.countDocuments({ event: 'lifeos_opened', date: { $gte: monthAgo } }),
-    EventModel.countDocuments({ event: 'ai_question_sent', date: { $gte: monthAgo } }),
-  ]);
+  // Les transactions et objectifs sont stockés dans des collections
+  // permanentes : ce sont des mesures réelles, indépendantes des événements.
+  const TxModel = req.getModel('TrividaTransaction', TransactionSchema);
+  const GoalModel = req.getModel('TrividaSavingsGoal', SavingsGoalSchema);
+  const txMatch = (since) => ({ createdAt: { $gte: since }, deleted: { $ne: true } });
   
-  sendResponse(res, {
-    transactions: { today: transactionsToday, week: transactionsWeek, month: transactionsMonth },
+  const [
+    transactionsToday,
+    transactionsWeek,
+    transactionsMonth,
     goalsCompleted,
     lifeOsVisits,
     aiQuestions,
+    eventsTotal,
+  ] = await Promise.all([
+    TxModel.countDocuments(txMatch(today)),
+    TxModel.countDocuments(txMatch(weekAgo)),
+    TxModel.countDocuments(txMatch(monthAgo)),
+    // Objectif atteint : statut terminé ou montant courant ≥ objectif.
+    GoalModel.countDocuments({ deleted: { $ne: true }, status: { $in: ['completed', 'achieved', 'done', 'termine', 'terminé'] } })
+      .then(n => n),
+    EventModel.countDocuments({ event: 'lifeos_opened', date: { $gte: monthAgo } }),
+    EventModel.countDocuments({ event: 'ai_question_sent', date: { $gte: monthAgo } }),
+    EventModel.countDocuments({}),
+  ]);
+  
+  // Un objectif peut aussi être atteint sans changement de statut.
+  let goalsReachedByAmount = 0;
+  try {
+    const rows = await GoalModel.aggregate([
+      { $match: { deleted: { $ne: true } } },
+      { $match: { $expr: { $gte: [{ $ifNull: ['$currentAmount', 0] }, { $ifNull: ['$targetAmount', Infinity] }] } } },
+      { $count: 'n' },
+    ]);
+    goalsReachedByAmount = rows[0]?.n || 0;
+  } catch (e) { /* agrégation indisponible */ }
+  
+  const hasEvents = eventsTotal > 0;
+  
+  sendResponse(res, {
+    transactions: { today: transactionsToday, week: transactionsWeek, month: transactionsMonth },
+    goalsCompleted: Math.max(goalsCompleted, goalsReachedByAmount),
+    lifeOsVisits,
+    aiQuestions,
+    eventsTotal,
+    // false ⇒ le panel affiche « Non instrumenté » plutôt qu'un 0 faux.
+    dataAvailability: {
+      transactions: true,
+      goalsCompleted: true,
+      lifeOsVisits: hasEvents,
+      aiQuestions: hasEvents,
+    },
   }, 'Métriques métier');
 });
 

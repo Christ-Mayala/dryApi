@@ -14,6 +14,7 @@ const {
     adminLogin,
     getUsers,
     getUserById,
+    getUserTransactions,
     updateUserStatus,
     updateUserPlan,
     getOverview,
@@ -87,6 +88,7 @@ router.post('/seed-admins', protect, requireSuperAdmin(true), (req, res, next) =
 router.get('/users/enriched', protect, requireSuperAdmin(), withAudit('ADMIN_GET_USERS_ENRICHED'), getUsersEnriched);
 router.get('/users', protect, requireSuperAdmin(), withAudit('ADMIN_GET_USERS'), getUsers);
 router.get('/users/:id', protect, requireSuperAdmin(), withAudit('ADMIN_GET_USER'), getUserById);
+router.get('/users/:id/transactions', protect, requireSuperAdmin(), withAudit('ADMIN_GET_USER_TRANSACTIONS'), getUserTransactions);
 
 // Statistiques
 router.get('/stats/overview', protect, requireSuperAdmin(), withAudit('ADMIN_STATS_OVERVIEW'), getOverview);
@@ -127,20 +129,23 @@ router.get('/intel/predictions', protect, requireSuperAdmin(), withAudit('ADMIN_
 // Abonnements — vue d'ensemble agrégée (plans, MRR estimé, essais)
 router.get('/subscriptions/overview', protect, requireSuperAdmin(), withAudit('ADMIN_SUBSCRIPTIONS_OVERVIEW'), getSubscriptionsOverview);
 
-// Support — aucun système de tickets n'est encore alimenté par l'app mobile :
-// les routes renvoient une vue vide cohérente au lieu d'une erreur 404.
+// Support — aucun système de tickets n'est encore alimenté par l'app mobile.
+// Les valeurs sont null + available:false (et non 0) pour que l'admin distingue
+// « mesuré à 0 » de « non instrumenté » : aucun modèle de tickets n'existe.
 router.get('/support/stats', protect, requireSuperAdmin(), withAudit('ADMIN_SUPPORT_STATS'), (req, res) => {
     sendResponse(res, {
-        openTickets: 0,
-        pendingTickets: 0,
-        resolvedTickets: 0,
-        avgResolutionTime: '—',
-        byType: {},
-        atRiskUsers: [],
-    }, 'Statistiques support (aucun ticket enregistré)');
+        available: false,
+        reason: 'no_ticket_system',
+        openTickets: null,
+        pendingTickets: null,
+        resolvedTickets: null,
+        avgResolutionTime: null,
+        byType: null,
+        atRiskUsers: null,
+    }, 'Statistiques support non instrumentées (aucun système de tickets)');
 });
 router.get('/support/tickets', protect, requireSuperAdmin(), withAudit('ADMIN_SUPPORT_TICKETS'), (req, res) => {
-    sendResponse(res, [], 'Tickets support (aucun ticket enregistré)');
+    sendResponse(res, [], 'Tickets support non instrumentés (aucun système de tickets dans l\'app)');
 });
 
 // Journal d'audit

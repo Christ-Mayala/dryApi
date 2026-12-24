@@ -61,6 +61,18 @@ const UserSchema = new mongoose.Schema({
         lastSeen: { type: Date },
     }],
 
+    // Sync mobile : horodatage de dernière synchronisation + appareils enregistrés.
+    // Écrits par sync.controller (push sync) mais strippés par le schéma strict
+    // tant qu'ils n'étaient pas déclarés → jamais persistés (0/12 docs avant
+    // instrumenter le 2026-12-24).
+    lastSyncAt: { type: Date, default: null },
+    deviceIds: [{ type: String }],
+    // Badges gamification : fusionnés par intel.controller (POST /intel/preferences).
+    badges: [{ type: mongoose.Schema.Types.Mixed }],
+    // Clé API utilisateur chiffrée : écrite par intel.controller, jamais renvoyée
+    // en clair (select:false + suppression dans les réponses admin).
+    apiKeyEnc: { type: String, select: false, default: null },
+
 
     googleId: { type: String, unique: true, sparse: true, select: false },
     facebookId: { type: String, unique: true, sparse: true, select: false },
@@ -116,6 +128,14 @@ const UserSchema = new mongoose.Schema({
         langue: { type: String, enum: ['fr'], default: 'fr' },
         theme: { type: String, enum: ['clair', 'sombre', 'auto'], default: 'auto' },
         reglagesDefaut: { type: mongoose.Schema.Types.Mixed, default: {} },
+        // Prefs envoyées par l'app mobile via POST /intel/preferences : déclarées
+        // ici sinon le schéma strict les strippait silencieusement à l'écriture
+        // (pays, devise, budget… perdus côté serveur avant 2026-12-24).
+        country: { type: String, trim: true },
+        currency: { type: String, trim: true, uppercase: true },
+        monthlyBudget: { type: Number, min: 0 },
+        language: { type: String, trim: true },
+        notifications: { type: Boolean },
     },
 }, {
     timestamps: true,
