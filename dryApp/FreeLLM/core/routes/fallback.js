@@ -76,11 +76,12 @@ function createFallbackRouter(ModelsModel, FallbackConfigModel, ApiKeysModel, Re
     const penalties = getAllPenalties();
     const penaltyMap = new Map(penalties.map(p => [p.modelDbId.toString(), p]));
 
-    const chain = items.map(it => {
+    const chain = items.filter(it => it.modelDbId).map(it => {
       const model = it.modelDbId;
-      const penalty = penaltyMap.get(it.modelDbId.toString());
+      const modelIdStr = model && (model._id || model).toString ? String(model._id || model) : null;
+      const penalty = modelIdStr ? penaltyMap.get(modelIdStr) : null;
       return {
-        modelDbId: it.modelDbId._id,
+        modelDbId: model ? (model._id || model) : null,
         priority: it.priority,
         effectivePriority: it.priority + (penalty?.penalty || 0),
         penalty: penalty?.penalty || 0,

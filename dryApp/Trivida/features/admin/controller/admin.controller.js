@@ -1642,6 +1642,7 @@ exports.sendMessage = asyncHandler(async (req, res) => {
     
     // Envoyer en lot (variables rendues individuellement)
     const results = [];
+    const whatsappErrors = [];
     // Cadence d'envoi : un rafale trop rapide déclenche les filtres anti-spam
     // du fournisseur (Brevo) et des boîtes de réception.
     const SEND_DELAY_MS = Number(process.env.MESSAGING_SEND_DELAY_MS) || 400;
@@ -1742,6 +1743,9 @@ exports.sendMessage = asyncHandler(async (req, res) => {
         }
         if (whatsappResult) {
             result.whatsapp = { sent: whatsappResult.success ? 1 : 0, failed: whatsappResult.success ? 0 : 1 };
+            if (!whatsappResult.success) {
+                whatsappErrors.push({ phone: whatsappResult.phone, error: whatsappResult.error, raw: whatsappResult.raw });
+            }
         }
         if (smsResult) {
             result.sms = { sent: smsResult.success ? 1 : 0, failed: smsResult.success ? 0 : 1 };
@@ -1763,6 +1767,7 @@ exports.sendMessage = asyncHandler(async (req, res) => {
         emailFailed: results.reduce((s, r) => s + (r.email?.failed || 0), 0),
         whatsappSent: results.reduce((s, r) => s + (r.whatsapp?.sent || 0), 0),
         whatsappFailed: results.reduce((s, r) => s + (r.whatsapp?.failed || 0), 0),
+        whatsappErrors,
         smsSent: results.reduce((s, r) => s + (r.sms?.sent || 0), 0),
         smsFailed: results.reduce((s, r) => s + (r.sms?.failed || 0), 0),
         skippedOptOut,
@@ -1774,6 +1779,134 @@ exports.sendMessage = asyncHandler(async (req, res) => {
     });
     
     sendResponse(res, summary, `${users.length} message(s) envoyé(s) via ${channel}`);
+});
+
+/**
+ * POST /admin/messaging/test-whatsapp
+ * Tester l'envoi WhatsApp via CallMeBot avec la configuration courante (ou des valeurs fournies)
+ * Body: { phone?, apiKey?, message? }
+ * Renvoie la réponse brute de CallMeBot pour identifier l'erreur.
+ */
+exports.testWhatsApp = asyncHandler(async (req, res) => {
+    const AdminSettings = req.getModel('TrividaAdminSettings', AdminSettingsSchema);
+    let settings = await AdminSettings.findOne();
+    if (!settings) settings = await AdminSettings.create({});
+
+    const phone = (req.body && req.body.phone) ? req.body.phone : (settings.whatsapp?.phone || '');
+    const apiKey = (req.body && req.body.apiKey) ? req.body.apiKey : (settings.whatsapp?.apiKey || '');
+    const message = (req.body && req.body.message) ? req.body.message : 'Test Trivida WhatsApp';
+
+    const { testWhatsApp } = require('../services/adminMessaging.service');
+    const result = await testWhatsApp({ phone, apiKey, message });
+    sendResponse(res, result, result.success ? 'Test WhatsApp réussi' : 'Test WhatsApp échoué');
+});
+
+/**
+ * GET /admin/messaging/whatsapp-links
+ * Générer des liens wa.me personnalisés pour chaque utilisateur ciblé.
+ * Query: target, message (optionnel, avec variables {name}, {plan}, ...)
+ * Retourne une liste { name, phone, url }.
+ */
+exports.getWhatsAppLinks = asyncHandler(async (req, res) => {
+    const User = req.getModel('User');
+    const AdminSettings = req.getModel('TrividaAdminSettings', AdminSettingsSchema);
+
+    let settings = await AdminSettings.findOne();
+    if (!settings) settings = await AdminSettings.create({});
+
+    const manifest = readAppManifestFile();
+    const updateUrl = manifest.playStoreUrl || DEFAULT_APP_MANIFEST.playStoreUrl;
+
+    const target = String(req.query.target || 'all');
+    const rawMessage = String(req.query.message || '');
+
+    let filter = {};
+    switch (target) {
+        case 'all':
+            filter = { status: 'active' };
+            break;
+        case 'free':
+            filter = { $or: [{ premiumPlan: 'free' }, { premiumPlan: null }], status: 'active' };
+            break;
+        case 'basic':
+            filter = { premiumPlan: 'basic', status: 'active' };
+            break;
+        case 'premium':
+            filter = { premiumPlan: 'premium', status: 'active' };
+            break;
+        case 'expiring':
+            filter = {
+                premiumPlan: { $in: ['basic', 'premium'] },
+                premiumUntil: { $gte: new Date(), $lte: new Date(Date.now() + (settings.alerts?.expiringDaysBefore || 7) * 24 * 60 * 60 * 1000) },
+            };
+            break;
+        case 'inactive':
+            filter = { status: 'active', lastLogin: { $lt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } };
+            break;
+        case 'no_activity':
+            filter = {
+                status: 'active',
+                $or: [
+                    { lastLogin: { $exists: false } },
+                    { lastLogin: null },
+                    { lastLogin: { $lt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } },
+                ],
+            };
+            break;
+        case 'no_transaction': {
+            let txUserIds = [];
+            try {
+                const TxModel = req.getModel('TrividaTransaction', TransactionSchema);
+                txUserIds = await TxModel.distinct('userId');
+            } catch (e) { /* model pas dispo */ }
+            filter = { status: 'active', _id: { $nin: txUserIds } };
+            break;
+        }
+        case 'outdated':
+            filter = { status: 'active' };
+            break;
+        case 'custom': {
+            const userIds = Array.isArray(req.query.userIds) ? req.query.userIds : [];
+            filter = { _id: { $in: userIds } };
+            break;
+        }
+        default:
+            throw httpError('target invalide', 400);
+    }
+
+    let users = await User.find(filter).select('name email telephone premiumPlan premiumUntil appVersion').lean();
+
+    if (target === 'outdated') {
+        users = users.filter(u => !u.appVersion || compareSemver(u.appVersion, manifest.latest) < 0);
+    }
+
+    users = users.filter(u => u.telephone);
+
+    if (users.length === 0) {
+        return sendResponse(res, [], 'Aucun utilisateur avec numéro de téléphone');
+    }
+
+    const normalize = (p) => String(p || '').replace(/[^0-9]/g, '');
+
+    const links = users.map(u => {
+        const vars = {
+            name: u.name || '',
+            email: u.email || '',
+            plan: u.premiumPlan || 'free',
+            expiry: u.premiumUntil ? new Date(u.premiumUntil).toLocaleDateString('fr-FR') : '',
+            version: manifest.latest || '',
+            updateUrl: updateUrl,
+            appVersion: u.appVersion || '',
+        };
+        const { renderTemplate } = require('../services/adminMessaging.service');
+        const rendered = rawMessage ? renderTemplate(rawMessage, vars) : '';
+        const phone = normalize(u.telephone);
+        if (!phone) return null;
+        const url = `https://wa.me/${phone}${rendered ? '?text=' + encodeURIComponent(rendered) : ''}`;
+        return { name: u.name || '', phone, url };
+    }).filter(Boolean);
+
+    sendResponse(res, links, `${links.length} lien(s) WhatsApp`);
 });
 
 /**

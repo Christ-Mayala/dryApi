@@ -116,31 +116,49 @@ async function sendEmail({ to, subject, html, text, headers }) {
  * @param {string} params.apiKey - Clé API CallMeBot
  * @returns {Promise<Object>} Résultat de l'envoi
  */
+function normalizeWhatsAppPhone(phone) {
+    return String(phone || '').replace(/[^0-9]/g, '');
+}
+
 async function sendWhatsApp({ phone, message, apiKey }) {
+    const normalizedPhone = normalizeWhatsAppPhone(phone);
     if (!apiKey) {
-        return { success: false, channel: 'whatsapp', phone, error: 'Clé API WhatsApp non configurée' };
+        return { success: false, channel: 'whatsapp', phone: normalizedPhone, error: 'Clé API WhatsApp non configurée', raw: null };
     }
-    
-    if (!phone) {
-        return { success: false, channel: 'whatsapp', phone, error: 'Numéro de téléphone manquant' };
+
+    if (!normalizedPhone) {
+        return { success: false, channel: 'whatsapp', phone: normalizedPhone, error: 'Numéro de téléphone manquant', raw: null };
     }
-    
+
     try {
         // CallMeBot API : GET https://api.callmebot.com/whatsapp.php?phone=...&text=...&apikey=...
         const encodedMessage = encodeURIComponent(message);
-        const url = `https://api.callmebot.com/whatsapp.php?phone=${phone}&text=${encodedMessage}&apikey=${apiKey}`;
-        
+        const url = `https://api.callmebot.com/whatsapp.php?phone=${normalizedPhone}&text=${encodedMessage}&apikey=${apiKey}`;
+
         const response = await axios.get(url, { timeout: 10000 });
-        
-        if (response.data && response.data.includes('success')) {
-            return { success: true, channel: 'whatsapp', phone };
+        const raw = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
+
+        if (raw && raw.toLowerCase().includes('success')) {
+            return { success: true, channel: 'whatsapp', phone: normalizedPhone, raw };
         }
-        
-        return { success: false, channel: 'whatsapp', phone, error: response.data || 'Réponse inconnue' };
+
+        return { success: false, channel: 'whatsapp', phone: normalizedPhone, error: raw || 'Réponse inconnue', raw };
     } catch (error) {
         console.error('[Messaging] Erreur WhatsApp:', error.message);
-        return { success: false, channel: 'whatsapp', phone, error: error.message };
+        return { success: false, channel: 'whatsapp', phone: normalizedPhone, error: error.message, raw: error.response?.data || null };
     }
+}
+
+/**
+ * Tester l'envoi WhatsApp via CallMeBot et renvoyer la réponse brute.
+ * @param {Object} params
+ * @param {string} params.phone - Numéro destinataire
+ * @param {string} params.apiKey - Clé API CallMeBot
+ * @param {string} [params.message] - Message de test
+ * @returns {Promise<Object>} Résultat avec la réponse brute de CallMeBot
+ */
+async function testWhatsApp({ phone, apiKey, message }) {
+    return sendWhatsApp({ phone, message: message || 'Test Trivida WhatsApp', apiKey });
 }
 
 /**
@@ -368,6 +386,7 @@ async function sendBulkMessage({ users, subject, message, channel, whatsappConfi
 module.exports = {
     sendEmail,
     sendWhatsApp,
+    testWhatsApp,
     sendSMS,
     renderTemplate,
     sendBulkMessage,
