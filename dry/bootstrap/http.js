@@ -224,7 +224,7 @@ const createApp = () => {
     res.sendFile(path.join(landingDir, 'pricing.html'));
   });
   app.get('/trivida/privacy', (req, res) => {
-    res.sendFile(path.join(landingDir, 'trivida-privacy.html'));
+    res.redirect(302, 'https://trivida.netlify.app/privacy');
   });
 
   return { app, allowedOrigins };
