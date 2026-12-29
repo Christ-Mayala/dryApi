@@ -2,6 +2,7 @@ const asyncHandler = require('express-async-handler');
 const sendResponse = require('../../../../../dry/utils/http/response');
 const { httpError } = require('../../../../../dry/utils/http/httpError');
 const config = require('../../../../../config/database');
+const { decryptSecret } = require('../../intel/utils/preferencesCrypto');
 const { PLANS, getEffectivePlan } = require('../../auth/entitlements.registry');
 const { getMemberRole } = require('../../workspace/workspace.service');
 const WorkspaceSchema = require('../../workspace/model/workspace.schema');
@@ -95,7 +96,25 @@ exports.chat = asyncHandler(async (req, res) => {
         throw httpError('Le champ messages est requis et doit être un tableau non vide', 400);
     }
 
-    const apiKey = process.env.FREELLM_API_KEY;
+    // ── Clé personnelle de l'utilisateur (Paramètres > IA) ──
+    // Priorité : clé envoyée dans la requête (saisie fraîche, push prefs
+    // possiblement échoué) → clé chiffrée stockée sur le compte → clé globale.
+    // Une clé personnelle est ILLIMITÉE : elle ne consomme pas le quota quotidien.
+    let userApiKey = null;
+    const bodyKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    if (bodyKey) {
+        userApiKey = bodyKey;
+    } else {
+        try {
+            const me = await User.findById(userId).select('+apiKeyEnc').lean();
+            if (me?.apiKeyEnc) userApiKey = decryptSecret(me.apiKeyEnc) || null;
+        } catch (err) {
+            console.warn('[AI] Clé personnelle illisible, clé globale utilisée:', err.message);
+        }
+    }
+    const usingPersonalKey = !!userApiKey;
+
+    const apiKey = userApiKey || process.env.FREELLM_API_KEY;
     if (!apiKey) {
         return sendResponse(res, null, 'Clé API FreeLLM non configurée côté serveur', false, undefined, 503);
     }
@@ -105,10 +124,13 @@ exports.chat = asyncHandler(async (req, res) => {
     const nextMidnight = getNextMidnight();
 
     // Quota espace (A-BIZ-3) si applicable, sinon quota personnel.
-    const scope = await resolveWorkspaceAiScope(req);
+    const scope = usingPersonalKey ? null : await resolveWorkspaceAiScope(req);
     let quotaState;
 
-    if (scope) {
+    if (usingPersonalKey) {
+        // Clé personnelle : aucun décompte (crédit de l'utilisateur, offre « Illimité »).
+        quotaState = { scope: 'personal_key', baseLimit: 0, bonus: 0, totalLimit: 0, used: 0, resetAt: null };
+    } else if (scope) {
         const Workspace = req.getModel('TrividaWorkspace', WorkspaceSchema);
         const wsId = scope.workspace._id != null ? scope.workspace._id : scope.workspace.id;
         const limit = scope.limit;
@@ -208,7 +230,12 @@ exports.chat = asyncHandler(async (req, res) => {
             body: JSON.stringify({ messages, max_tokens: 2048 }),
         });
     } catch (err) {
-        return sendResponse(res, null, `Erreur réseau vers FreeLLM : ${err.message}`, false, undefined, 502);
+        console.error('[AI] Network error to FreeLLM:', err.message);
+        const isTimeout = /timeout|abort|timed out/i.test(err?.message || '');
+        const safeMessage = isTimeout
+            ? 'Le service IA met trop de temps à répondre. Réessayez dans un instant.'
+            : "Le service IA est indisponible pour le moment. Réessayez plus tard.";
+        return sendResponse(res, null, safeMessage, false, undefined, 502);
     }
 
     const text = await freeLlmResponse.text();
@@ -216,19 +243,28 @@ exports.chat = asyncHandler(async (req, res) => {
     try { json = JSON.parse(text); } catch { json = { error: { message: text } }; }
 
     if (!freeLlmResponse.ok) {
-        return sendResponse(res, json, json.error?.message || 'Erreur FreeLLM', false, undefined, freeLlmResponse.status);
+        const upstreamMsg = json?.error?.message || json?.message || 'Erreur FreeLLM';
+        console.error('[AI] FreeLLM error:', freeLlmResponse.status, upstreamMsg);
+        const isTimeout = /timeout|all providers exhausted/i.test(upstreamMsg);
+        const safeMessage = freeLlmResponse.status === 429
+            ? 'Le service IA est temporairement saturé. Réessayez dans quelques instants.'
+            : isTimeout
+                ? 'Le service IA met trop de temps à répondre. Réessayez dans un instant.'
+                : "Le service IA est indisponible pour le moment. Réessayez plus tard.";
+        return sendResponse(res, null, safeMessage, false, undefined, freeLlmResponse.status >= 400 ? freeLlmResponse.status : 502);
     }
 
-    const remaining = Math.max(0, quotaState.totalLimit - quotaState.used);
-    const quota = {
-        remaining,
-        dailyLimit: quotaState.totalLimit,
-        baseLimit: quotaState.baseLimit,
-        bonus: quotaState.bonus,
-        scope: quotaState.scope,
-        resetAt: quotaState.resetAt,
-    };
-    if (quotaState.workspaceId) quota.workspaceId = quotaState.workspaceId;
+    const quota = usingPersonalKey
+        ? { remaining: -1, dailyLimit: -1, unlimited: true, scope: 'personal_key', baseLimit: 0, bonus: 0, resetAt: null }
+        : {
+            remaining: Math.max(0, quotaState.totalLimit - quotaState.used),
+            dailyLimit: quotaState.totalLimit,
+            baseLimit: quotaState.baseLimit,
+            bonus: quotaState.bonus,
+            scope: quotaState.scope,
+            resetAt: quotaState.resetAt,
+          };
+    if (!usingPersonalKey && quotaState.workspaceId) quota.workspaceId = quotaState.workspaceId;
     sendResponse(res, { ...json, _quota: quota }, 'OK');
 });
 

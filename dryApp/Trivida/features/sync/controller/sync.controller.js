@@ -616,19 +616,96 @@ exports.push = asyncHandler(async (req, res) => {
 
 // ─── Pull ─────────────────────────────────────────────────────────────────────
 
+const PULL_CURSOR_VERSION = 1;
+const PULL_DEFAULT_LIMIT = 200;
+const PULL_MAX_LIMIT = 500;
+
+/** Encode les clés de pagination (une par entité) dans un curseur opaque. */
+function encodePullCursor(keysByEntity) {
+    return Buffer.from(JSON.stringify({ v: PULL_CURSOR_VERSION, k: keysByEntity }), 'utf8').toString('base64url');
+}
+
+/**
+ * Décode le curseur de pull :
+ *  - opaque (base64url JSON) → { keys } : clé (updatedAt, createdAt, _id) par entité ;
+ *  - numérique (anciens clients) → { legacyDate } : équivaut à `since` ;
+ *  - illisible → { invalid: true }.
+ */
+function decodePullCursor(raw) {
+    if (!raw) return null;
+    const value = String(raw).trim();
+    if (!value) return null;
+    if (/^\d+$/.test(value)) return { legacyDate: new Date(Number(value)) };
+    try {
+        const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+        if (parsed && parsed.v === PULL_CURSOR_VERSION && parsed.k && typeof parsed.k === 'object') {
+            return { keys: parsed.k };
+        }
+    } catch (_) { /* curseur illisible */ }
+    return { invalid: true };
+}
+
+/** Clé de tri stable d'un document : (updatedAt, createdAt, _id). */
+function toPullKey(doc) {
+    const updated = doc.updatedAt ? new Date(doc.updatedAt).getTime() : 0;
+    const rawCreated = doc.createdAt ? new Date(doc.createdAt).getTime() : updated;
+    const created = Number.isFinite(rawCreated) ? rawCreated : updated;
+    return {
+        t: Number.isFinite(updated) ? updated : 0,
+        c: created,
+        id: String(doc._id ?? ''),
+    };
+}
+
+/**
+ * Filtre keyset : documents strictement après `key` dans l'ordre
+ * (updatedAt ASC, createdAt ASC, _id ASC). `_id` est casté en ObjectId quand
+ * le schéma l'exige (sinon comparaison de chaînes pour les tests/mocks).
+ */
+function buildKeysetFilter(key, Model) {
+    if (!key || typeof key !== 'object') return null;
+    const t = Number(key.t) || 0;
+    const c = Number(key.c) || t;
+    const updatedAt = new Date(t);
+    const createdAt = new Date(c);
+    let id = String(key.id ?? '');
+    try {
+        if (id && Model?.schema?.path?.('_id')?.instance === 'ObjectId' && /^[a-f0-9]{24}$/i.test(id)) {
+            id = new (Model.base.Types.ObjectId)(id);
+        }
+    } catch (_) { /* garde l'identifiant en chaîne */ }
+    return {
+        $or: [
+            { updatedAt: { $gt: updatedAt } },
+            { updatedAt, createdAt: { $gt: createdAt } },
+            { updatedAt, createdAt, _id: { $gt: id } },
+        ],
+    };
+}
+
 exports.pull = asyncHandler(async (req, res) => {
     const userId    = req.user._id;
     const sinceRaw  = req.query.since ? parseInt(req.query.since, 10) : null;
-    const sinceDate = sinceRaw ? new Date(sinceRaw) : null;
-    const limit     = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 20), 500);
-    const cursor    = req.query.cursor ? new Date(parseInt(req.query.cursor, 10)) : null;
+    const decodedCursor = decodePullCursor(req.query.cursor);
+    if (decodedCursor?.invalid) {
+        sendResponse(res, null, 'Curseur de synchronisation invalide', false, undefined, 400);
+        return;
+    }
+    // Compatibilité : un curseur numérique historique équivaut à `since`.
+    const sinceDate = (sinceRaw ? new Date(sinceRaw) : null) || decodedCursor?.legacyDate || null;
+    const cursorKeys = decodedCursor?.keys || null;
+    const limit     = Math.min(Math.max(parseInt(req.query.limit, 10) || PULL_DEFAULT_LIMIT, 1), PULL_MAX_LIMIT);
 
-    console.log(`📤 [Sync Pull] userId=${userId} since=${sinceDate || 'le début'} limit=${limit} cursor=${cursor || 'aucun'}`);
+    console.log(`📤 [Sync Pull] userId=${userId} since=${sinceDate || 'le début'} limit=${limit} cursor=${cursorKeys ? 'page' : 'aucun'}`);
 
     const changes = [];
-    const meta    = { total: 0, entities: {} };
+    const meta    = { total: 0, entities: {}, hasMore: false, nextCursor: null, errors: [] };
+    const nextKeys = { ...(cursorKeys || {}) };
+    let hasMore = false;
 
-    const isIncremental = Boolean(sinceDate || cursor);
+    // Un curseur keyset opaque borne déjà les résultats par entité ; le filtre
+    // temporel `since` ne s'applique qu'aux pulls incrémentaux.
+    const isIncremental = Boolean(sinceDate);
 
     // Contexte multi-tenant : les membres d'un ou plusieurs workspaces Business
     // reçoivent aussi les entités Business partagées (plans des propriétaires
@@ -649,22 +726,35 @@ exports.pull = asyncHandler(async (req, res) => {
                 userId,
                 workspaceIds: scopedWorkspaceIds,
                 incremental: isIncremental,
-                since: sinceDate || cursor,
+                since: sinceDate || undefined,
+                // Sync par curseur (pages suivantes ou pull incrémental keyset) :
+                // les tombstones doivent être renvoyés pour propager les DELETE.
+                includeDeleted: Boolean(cursorKeys),
             });
 
             const totalForEntity = await Model.countDocuments(baseQuery);
             meta.total += totalForEntity;
-            meta.entities[entity] = { total: totalForEntity, returned: 0 };
 
-            const docs = await Model.find(baseQuery)
+            const keyset = buildKeysetFilter(cursorKeys?.[entity], Model);
+            const query = keyset ? { $and: [baseQuery, keyset] } : baseQuery;
+
+            const fetched = await Model.find(query)
                 // Inclure les tombstones (soft-deleted) pour propager les DELETE
                 // entre appareils (sinon le pre-hook /^find/ les exclurait).
                 .setOptions({ includeDeleted: true })
                 .sort({ updatedAt: 1, createdAt: 1, _id: 1 })
-                .limit(limit)
+                .limit(limit + 1)
                 .lean();
 
-            meta.entities[entity].returned = docs.length;
+            const candidates = Array.isArray(fetched) ? fetched : [];
+            const entityHasMore = candidates.length > limit;
+            const docs = entityHasMore ? candidates.slice(0, limit) : candidates;
+            if (entityHasMore) hasMore = true;
+
+            meta.entities[entity] = { total: totalForEntity, returned: docs.length, hasMore: entityHasMore };
+            if (docs.length > 0) {
+                nextKeys[entity] = toPullKey(docs[docs.length - 1]);
+            }
 
             // Pour les factures : déduplication `invoiceNumber` dans la réponse
             // afin que le client SQLite UNIQUE ne soit jamais violé.
@@ -713,10 +803,19 @@ exports.pull = asyncHandler(async (req, res) => {
             }
         } catch (error) {
             console.error(`[Sync Pull] Erreur ${entity}:`, error.message);
+            meta.errors.push(entity);
         }
     }
 
-    console.log(`✅ [Sync Pull] ${changes.length} modification(s) à envoyer (total candidats: ${meta.total})`);
+    meta.hasMore = hasMore;
+    // Toujours renvoyer la position atteinte dès qu'au moins une clé existe :
+    // le client la stocke comme curseur de reprise (même sur la dernière page),
+    // puis la renvoie au pull suivant pour ne récupérer que les nouveautés.
+    meta.nextCursor = hasMore || Object.keys(nextKeys).length > 0
+        ? encodePullCursor(nextKeys)
+        : null;
+
+    console.log(`✅ [Sync Pull] ${changes.length} modification(s) à envoyer (total candidats: ${meta.total}, hasMore=${meta.hasMore})`);
     sendResponse(res, { changes, meta }, 'Modifications récupérées');
 });
 

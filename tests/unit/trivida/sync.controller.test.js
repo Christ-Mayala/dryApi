@@ -159,6 +159,60 @@ describe('Sync Controller (multi-appareils)', () => {
         if (extra) extra();
     }
 
+    // ─── Évaluateur en mémoire pour tester la vraie pagination keyset ────────
+
+    function compareVals(a, b) {
+        const av = a instanceof Date ? a.getTime() : a;
+        const bv = b instanceof Date ? b.getTime() : b;
+        if (typeof av === 'number' || typeof bv === 'number') {
+            return av > bv ? 1 : av < bv ? -1 : 0;
+        }
+        const as = String(av);
+        const bs = String(bv);
+        return as > bs ? 1 : as < bs ? -1 : 0;
+    }
+
+    function matchesFilter(doc, filter) {
+        if (!filter) return true;
+        if (filter.$and) return filter.$and.every((f) => matchesFilter(doc, f));
+        if (filter.$or) return filter.$or.some((f) => matchesFilter(doc, f));
+        return Object.entries(filter).every(([key, cond]) => {
+            const val = doc[key];
+            if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
+                if ('$ne' in cond) return val !== cond.$ne;
+                if ('$gt' in cond) return val != null && compareVals(val, cond.$gt) > 0;
+                if ('$gte' in cond) return val != null && compareVals(val, cond.$gte) >= 0;
+                if ('$in' in cond) return cond.$in.map(String).includes(String(val));
+            }
+            return compareVals(val, cond) === 0;
+        });
+    }
+
+    /** Modèle Mongo simulé : find(query) filtre/trie/pagine réellement. */
+    function makePaginatedModel(docs) {
+        const model = {
+            updateOne: jest.fn().mockResolvedValue(),
+            countDocuments: jest.fn(async (query) => docs.filter((d) => matchesFilter(d, query)).length),
+            find: jest.fn((query) => {
+                let max = Infinity;
+                const chain = {
+                    setOptions: () => chain,
+                    sort: () => chain,
+                    limit: (n) => { max = n; return chain; },
+                    lean: async () => docs
+                        .filter((d) => matchesFilter(d, query))
+                        .sort((a, b) =>
+                            compareVals(a.updatedAt, b.updatedAt)
+                            || compareVals(a.createdAt, b.createdAt)
+                            || compareVals(String(a._id), String(b._id)))
+                        .slice(0, max),
+                };
+                return chain;
+            }),
+        };
+        return model;
+    }
+
     // ─── Tests ────────────────────────────────────────────────────────────────
 
     describe('push — INSERT', () => {
@@ -478,6 +532,173 @@ describe('Sync Controller (multi-appareils)', () => {
             expect(numbers[0]).toBe('FAC-100');
             expect(numbers[1]).toBe('FAC-100-2');
             expect(new Set(numbers).size).toBe(2); // 2 uniques
+        });
+
+        it('12b. Pagination keyset : toutes les transactions sont récupérées page par page, sans doublon', async () => {
+            const base = new Date('2026-09-01T10:00:00.000Z').getTime();
+            const docs = Array.from({ length: 5 }, (_, i) => makeDoc({
+                _id: `DOC_${i + 1}`,
+                localId: i + 1,
+                updatedAt: new Date(base + i * 1000),
+                createdAt: new Date(base + i * 1000),
+            }));
+            mockTransactionModel = makePaginatedModel(docs);
+            mockFindForPull(mockInvoiceModel, []);
+            mockPullGetModel();
+
+            const collected = [];
+            let cursor = null;
+            let pages = 0;
+            let lastMeta = null;
+
+            do {
+                pages++;
+                req.query = { limit: '2', ...(cursor ? { cursor } : {}) };
+                res = makeResponse();
+                await syncController.pull(req, res, jest.fn());
+                const payload = sendResponse.mock.calls[sendResponse.mock.calls.length - 1][1];
+                lastMeta = payload.meta;
+                collected.push(...payload.changes.filter((c) => c.entity === 'transaction').map((c) => c.data.localId));
+                cursor = payload.meta.nextCursor;
+                if (pages === 1) {
+                    expect(payload.changes).toHaveLength(2);
+                    expect(payload.meta.hasMore).toBe(true);
+                    expect(typeof payload.meta.nextCursor).toBe('string');
+                    expect(payload.meta.entities.transaction).toMatchObject({ total: 5, returned: 2, hasMore: true });
+                }
+                expect(pages).toBeLessThan(10);
+            } while (lastMeta.hasMore && cursor);
+
+            expect(pages).toBe(3);
+            expect(collected).toEqual([1, 2, 3, 4, 5]);
+            expect(new Set(collected).size).toBe(5);
+            expect(lastMeta.hasMore).toBe(false);
+            // La dernière page renvoie quand même la position atteinte : le client
+            // la stocke comme curseur de reprise pour ses pulls incrémentaux.
+            expect(typeof lastMeta.nextCursor).toBe('string');
+            expect(lastMeta.errors).toEqual([]);
+
+            // Re-pull avec le curseur final sans nouveauté → aucune modification.
+            req.query = { limit: '2', cursor: lastMeta.nextCursor };
+            res = makeResponse();
+            await syncController.pull(req, res, jest.fn());
+            const repull = sendResponse.mock.calls[sendResponse.mock.calls.length - 1][1];
+            expect(repull.changes).toHaveLength(0);
+            expect(repull.meta.hasMore).toBe(false);
+        });
+
+        it('12g. Curseur keyset : les tombstones (DELETE) survenus après le curseur sont propagés', async () => {
+            const base = new Date('2026-09-01T10:00:00.000Z').getTime();
+            const docs = [
+                makeDoc({ _id: 'DOC_1', localId: 1, updatedAt: new Date(base), createdAt: new Date(base) }),
+                makeDoc({ _id: 'DOC_2', localId: 2, updatedAt: new Date(base + 1000), createdAt: new Date(base + 1000) }),
+                makeDoc({
+                    _id: 'DOC_3', localId: 3, deleted: true,
+                    updatedAt: new Date(base + 5000), createdAt: new Date(base + 2000),
+                    deletedAt: new Date(base + 5000),
+                }),
+            ];
+            mockTransactionModel = makePaginatedModel(docs);
+            mockFindForPull(mockInvoiceModel, []);
+            mockPullGetModel();
+
+            // 1er pull complet : les docs supprimés ne sont pas envoyés.
+            req.query = { limit: '2' };
+            res = makeResponse();
+            await syncController.pull(req, res, jest.fn());
+            const page1 = sendResponse.mock.calls[sendResponse.mock.calls.length - 1][1];
+            expect(page1.changes.map((c) => c.data.localId)).toEqual([1, 2]);
+            expect(typeof page1.meta.nextCursor).toBe('string');
+
+            // 2e pull avec le curseur : la suppression postérieure est propagée.
+            req.query = { limit: '2', cursor: page1.meta.nextCursor };
+            res = makeResponse();
+            await syncController.pull(req, res, jest.fn());
+            const page2 = sendResponse.mock.calls[sendResponse.mock.calls.length - 1][1];
+            const txChanges = page2.changes.filter((c) => c.entity === 'transaction');
+            expect(txChanges).toHaveLength(1);
+            expect(txChanges[0].operation).toBe('DELETE');
+            expect(txChanges[0].data.localId).toBe(3);
+        });
+
+        it('12c. Pagination keyset : la 2e page applique un filtre strictement postérieur à la clé', async () => {
+            const base = new Date('2026-09-01T10:00:00.000Z').getTime();
+            // Même updatedAt pour les 3 docs : départage par createdAt puis _id.
+            const docs = [
+                makeDoc({ _id: 'DOC_B', localId: 2, updatedAt: new Date(base), createdAt: new Date(base) }),
+                makeDoc({ _id: 'DOC_A', localId: 1, updatedAt: new Date(base), createdAt: new Date(base) }),
+                makeDoc({ _id: 'DOC_C', localId: 3, updatedAt: new Date(base), createdAt: new Date(base + 1000) }),
+            ];
+            mockTransactionModel = makePaginatedModel(docs);
+            mockFindForPull(mockInvoiceModel, []);
+            mockPullGetModel();
+
+            req.query = { limit: '2' };
+            res = makeResponse();
+            await syncController.pull(req, res, jest.fn());
+            const page1 = sendResponse.mock.calls[sendResponse.mock.calls.length - 1][1];
+            expect(page1.changes.map((c) => c.data.localId)).toEqual([1, 2]);
+            expect(page1.meta.hasMore).toBe(true);
+
+            req.query = { limit: '2', cursor: page1.meta.nextCursor };
+            res = makeResponse();
+            await syncController.pull(req, res, jest.fn());
+            const page2 = sendResponse.mock.calls[sendResponse.mock.calls.length - 1][1];
+            expect(page2.changes.map((c) => c.data.localId)).toEqual([3]);
+            expect(page2.meta.hasMore).toBe(false);
+
+            // La requête de la 2e page combine le filtre tenant et le keyset.
+            const secondQuery = mockTransactionModel.find.mock.calls[1][0];
+            expect(secondQuery.$and).toHaveLength(2);
+        });
+
+        it('12d. Curseur numérique historique : traité comme `since` (compatibilité)', async () => {
+            const docs = [
+                makeDoc({
+                    _id: 'DOC_1', localId: 1,
+                    updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+                    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+                }),
+                makeDoc({
+                    _id: 'DOC_2', localId: 2,
+                    updatedAt: new Date('2026-02-01T00:00:00.000Z'),
+                    createdAt: new Date('2026-02-01T00:00:00.000Z'),
+                }),
+            ];
+            mockTransactionModel = makePaginatedModel(docs);
+            mockFindForPull(mockInvoiceModel, []);
+            mockPullGetModel();
+
+            req.query = { cursor: String(new Date('2026-01-15T00:00:00.000Z').getTime()) };
+            res = makeResponse();
+            await syncController.pull(req, res, jest.fn());
+
+            const payload = sendResponse.mock.calls[sendResponse.mock.calls.length - 1][1];
+            expect(payload.changes.map((c) => c.data.localId)).toEqual([2]);
+            expect(payload.meta.hasMore).toBe(false);
+        });
+
+        it('12e. Erreur sur une entité : signalée dans meta.errors pour ne pas avancer le curseur', async () => {
+            mockTransactionModel.find.mockImplementation(() => { throw new Error('DB down'); });
+            mockFindForPull(mockInvoiceModel, []);
+            mockPullGetModel();
+
+            req.query = {};
+            res = makeResponse();
+            await syncController.pull(req, res, jest.fn());
+
+            const payload = sendResponse.mock.calls[sendResponse.mock.calls.length - 1][1];
+            expect(payload.meta.errors).toContain('transaction');
+        });
+
+        it('12f. Curseur opaque invalide : erreur 400 explicite', async () => {
+            req.query = { cursor: 'not-a-valid-cursor' };
+            res = makeResponse();
+            await syncController.pull(req, res, jest.fn());
+
+            expect(sendResponse).toHaveBeenLastCalledWith(
+                res, null, 'Curseur de synchronisation invalide', false, undefined, 400,
+            );
         });
     });
 

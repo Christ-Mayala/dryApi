@@ -406,8 +406,10 @@ function resolvePushOwnership({ userId, workspace, ownerPlan } = {}) {
  * - Solo : { userId, deleted != true }
  * - Workspace : union (userId OU workspaceId ∈ ids), plus filtre deleted.
  * - Incrémental : ajoute une fenêtre temporelle (updatedAt/createdAt/deletedAt).
+ * - `includeDeleted` (sync par curseur keyset) : n'exclut pas les tombstones,
+ *   pour que les suppressions survenues après le curseur soient propagées.
  */
-function buildTenantFilter({ userId, workspaceIds = [], incremental = false, since } = {}) {
+function buildTenantFilter({ userId, workspaceIds = [], incremental = false, since, includeDeleted = false } = {}) {
   const hasWorkspaces = Array.isArray(workspaceIds) && workspaceIds.length > 0;
 
   const tenantClause = hasWorkspaces
@@ -420,6 +422,9 @@ function buildTenantFilter({ userId, workspaceIds = [], incremental = false, sin
     : { userId };
 
   if (!incremental) {
+    if (includeDeleted) {
+      return hasWorkspaces ? { $and: [tenantClause] } : { userId };
+    }
     if (hasWorkspaces) {
       return {
         $and: [tenantClause, { deleted: { $ne: true } }],

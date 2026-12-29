@@ -94,6 +94,18 @@ exports.getAiQuota = asyncHandler(async (req, res) => {
     return sendResponse(res, null, 'Utilisateur non trouve', false, undefined, 404);
   }
 
+  // ── Clé personnelle FreeLLM : offre « Illimité » ──
+  // L'utilisateur qui a configuré sa propre clé dans Paramètres > IA ne
+  // consomme pas le quota quotidien (cf. ai.controller chat).
+  try {
+    const withKey = await User.findById(userId).select('+apiKeyEnc').lean();
+    if (withKey?.apiKeyEnc) {
+      return sendResponse(res, { remaining: -1, dailyLimit: -1, resetAt: null, unlimited: true, scope: 'personal_key' });
+    }
+  } catch (err) {
+    console.warn('[AI] Lecture clé personnelle impossible:', err.message);
+  }
+
   const dailyLimit = getDailyLimit(user.premiumPlan);
 
   // Plan illimité (Enterprise) : on envoie -1 comme indicateur
