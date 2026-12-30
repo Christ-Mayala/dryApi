@@ -56,4 +56,15 @@ router.delete('/account', protect, withAudit('TRIVIDA_DELETE_ACCOUNT'), deleteMe
 
 // REMOVED: exposition de FREELLM_API_KEY (fuite de secret). IA globale via /ai/chat.
 
+const web = require('../controller/web.controller');
+// Le relais Next.js mutualise une adresse IP. Isoler ce quota de celui des connexions.
+const { createRateLimiter } = require('../../../../../dry/middlewares/protection/distributedRateLimiter');
+const rotationLimiter = createRateLimiter({ name: 'trivida-web-rotate', windowMs: 60000, max: 600 });
+router.post('/web/rotate', rotationLimiter, web.rotate);
+router.post('/web/sessions', protect, web.sessions);
+router.post('/web/revoke', protect, web.revoke);
+router.get('/web/privacy', protect, web.privacy);
+router.patch('/web/privacy', protect, web.privacy);
+router.post('/web/visit', protect, web.visit);
+
 module.exports = router;

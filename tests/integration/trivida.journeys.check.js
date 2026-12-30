@@ -188,6 +188,14 @@ async function main() {
 
     await check('épargne, dette, client, facture, stock : persistés et relus', async () => {
       const { user } = await registerUser('metier');
+      const denied = await push(user, [{
+        entity: 'customer', localId: 9, operation: 'INSERT', payload: { name: 'Exemple' },
+      }]);
+      assert.equal(denied.body.data.errors[0].code, 'PLAN_REQUIRED');
+      user.premiumPlan = 'business';
+      user.isPremium = true;
+      user.premiumUntil = new Date(Date.now() + 86400000);
+      await user.save();
 
       const res = await push(user, [
         {
@@ -258,8 +266,7 @@ async function main() {
         await aiQuota.consumeAiRequest(buildReq({ user }), res);
         codes.push(res.statusCode);
       }
-      assert.equal(codes.filter((c) => c === 200).length, 5);
-      assert.equal(codes.filter((c) => c === 429).length, 1);
+      assert.deepEqual(codes, [200, 200, 200, 429, 429, 429]);
     });
 
     await check('déconnexion → refresh refusé', async () => {

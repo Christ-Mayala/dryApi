@@ -127,6 +127,7 @@ exports.deleteMe = asyncHandler(async (req, res) => {
         console.error('[DeleteAccount] Erreur suppression conversations IA:', error.message);
     }
 
+    await req.getModel('TrividaWebState', require('../model/webState.schema')).deleteOne({ _id: userId });
     await User.findByIdAndDelete(userId);
 
     sendResponse(res, null, 'Compte supprimé définitivement');
