@@ -15,7 +15,8 @@ const TransactionSchema = new mongoose.Schema({
   description: { type: String, default: '' },
   activityId: { type: mongoose.Schema.Types.Mixed }, // Mixed pour accepter nombres (SQLite) et ObjectId
   linkedId: { type: mongoose.Schema.Types.Mixed },   // Mixed pour accepter nombres (SQLite) et ObjectId
-  moduleType: { type: String, enum: ['debt', 'activity', 'activity_recette', 'savings', 'invoice', null] },
+  expenseKind: { type: String, enum: ['fixed', 'variable', 'exceptional', 'discretionary', 'unclassified', null] },
+  moduleType: { type: String, enum: ['personal', 'recurring', 'debt', 'activity', 'activity_recette', 'savings', 'invoice', null] },
   isBusiness: { type: Number, default: 0 }, // 1 = transaction professionnelle (recette/vente)
   items: { type: String },
   deleted: { type: Boolean, default: false },

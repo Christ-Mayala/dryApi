@@ -1,0 +1,74 @@
+const mongoose=require('mongoose');
+const { MongoMemoryReplSet }=require('mongodb-memory-server');
+const {atomicPush}=require('../../dryApp/Trivida/features/sync/controller/intelAtomic');
+const txSchema=require('../../dryApp/Trivida/features/transaction/model/transaction.schema');
+const goalSchema=require('../../dryApp/Trivida/features/savings/model/savingsGoal.schema');
+const {test,before:beforeAll,after:afterAll}=require('node:test');
+const {expect}=require('expect');
+let rs,db,models;
+const userId=new mongoose.Types.ObjectId();
+const item=id=>({entity:'transaction',operation:'INSERT',localId:String(id),payload:{description:'Riz',amount:1000,type:'depense',moduleType:'personal',category:'Alimentation',date:1700000000000}});
+const push=(operations,batchId)=>atomicPush({operations,batchId,userId,model:e=>models[e]});
+beforeAll(async()=>{
+  rs=await MongoMemoryReplSet.create({replSet:{count:1}});
+  db=await mongoose.createConnection(rs.getUri()).asPromise();
+  models={transaction:db.model('Tx',txSchema),savings_goal:db.model('Goal',goalSchema)};
+  await Promise.all(Object.values(models).map(m=>m.init()));
+});
+afterAll(async()=>{await db?.close();await rs?.stop();});
+test('Rejeu et échec après insertion sans trace partielle',async()=>{
+  const saved=await push([item(1),item(2)],'batch_one');
+  expect(await push([item(1),item(2)],'batch_one')).toEqual(saved);
+  await expect(push([item(3),item(1)],'batch_two')).rejects.toThrow();
+  await expect(push([item(4)],'batch_one')).rejects.toThrow();
+  expect(await models.transaction.countDocuments()).toBe(2);
+  expect(await db.collection('trivida_intel_receipts').countDocuments()).toBe(1);
+});
+test('Un versement et son objectif sont validés puis annulés ensemble',async()=>{
+  await models.savings_goal.create({userId,localId:8,currentAmount:100,targetAmount:5000,name:'PC'});
+  const row=item(5);
+  Object.assign(row.payload,{moduleType:'savings',category:'Épargne',linkedId:8});
+  const goal={entity:'savings_goal',localId:'8',operation:'UPDATE',payload:{name:'PC',currentAmount:1100}};
+  await push([row,goal],'batch_goal');
+  expect((await models.savings_goal.findOne()).currentAmount).toBe(1100);
+  goal.payload.currentAmount=100;
+  await push([{...row,operation:'DELETE',payload:{}},goal],'undo_goal');
+  expect((await models.savings_goal.findOne()).currentAmount).toBe(100);
+  expect(await models.transaction.findOne({localId:5})).toBeNull();
+});
+test('Un identifiant tiers ou une opération professionnelle invalide le lot',async()=>{
+  const tx=item(7);
+  tx.payload.userId='other';
+  await expect(push([tx],'invalid_1')).rejects.toThrow();
+  delete tx.payload.userId;
+  tx.payload.isBusiness=1;
+  await expect(push([tx],'invalid_2')).rejects.toThrow();
+});
+test('Affectation libre : deux écritures et un objectif, sans double versement', async()=>{
+  const Goal=models.savings_goal;
+  await Goal.create({userId,localId:38,name:'Voyage',currentAmount:0,targetAmount:5000,status:'active'});
+  const debit=item(31),credit=item(32);
+  Object.assign(debit.payload,{type:'retrait_epargne',category:'Retrait Épargne'});
+  Object.assign(credit.payload,{moduleType:'savings',category:'Épargne',linkedId:38});
+  const target={entity:'savings_goal',operation:'UPDATE',localId:'38',payload:{name:'Voyage',currentAmount:1000}};
+  const lot=[debit,credit,target];
+  debit.payload.amount=999;
+  await expect(push(lot,'invalid_amount')).rejects.toThrow();
+  debit.payload.amount=1000;
+  await Goal.updateOne({localId:38},{status:'archived'});
+  await expect(push(lot,'archived_goal')).rejects.toThrow();
+  expect(await models.transaction.countDocuments({localId:31})).toBe(0);
+  await Goal.updateOne({localId:38},{status:'active'});
+  await push(lot,'transfert_libre');
+  await push(lot,'transfert_libre');
+  expect((await Goal.findOne({localId:38})).currentAmount).toBe(1000);
+  expect(await models.transaction.countDocuments({localId:{$in:[31,32]}})).toBe(2);
+});
+test('Le schéma conserve les types récurrents et la classe de dépense',async()=>{
+  const doc=await models.transaction.create({userId,localId:80,...item(80).payload,moduleType:'recurring',expenseKind:'fixed'});
+  const read=await models.transaction.findById(doc._id).lean();
+  expect(read.expenseKind).toBe('fixed');
+  expect(read.moduleType).toBe('recurring');
+  await models.transaction.updateOne({_id:doc._id},{expenseKind:'variable'},{runValidators:true});
+  expect((await models.transaction.findById(doc._id).lean()).expenseKind).toBe('variable');
+});

@@ -335,6 +335,20 @@ exports.push = asyncHandler(async (req, res) => {
 
     console.log(`📥 [Sync Push] ${operations.length} op(s) de l'utilisateur ${userId}`);
 
+    if(req.intelAtomic){
+        // Ne pas journaliser les montants ou les libellés en cas de nouvelle tentative.
+        req.body={batchId:req.body.batchId,count:operations.length};
+        const { atomicPush }=require('./intelAtomic');
+        try {
+            const results=await atomicPush({operations,batchId:req.body.batchId,userId,model:entity=>getModelForEntity(req,entity)});
+            return sendResponse(res,{results,errors:[],syncedCount:results.length,batchId:req.body.batchId},'Liste synchronisée');
+        } catch(error) {
+            const invalid=error.message.startsWith('Lot Intel');
+            if(!invalid) console.warn('[Sync Intel] Échec de transaction',error.name,error.codeName||error.code);
+            if(error.code===20) return res.status(503).json({success:false,code:'TRANSACTIONS_UNAVAILABLE',error:'Le serveur MongoDB ne permet pas les transactions groupées. La liste reste sur cet appareil.'});
+            return res.status(invalid?409:503).json({success:false,error:invalid?error.message:'Transaction indisponible. Liste conservée sur cet appareil.'});
+        }
+    }
     const results = [];
     const errors  = [];
     let lastSyncAtUpdated = false;
@@ -387,6 +401,22 @@ exports.push = asyncHandler(async (req, res) => {
             // Liste noire des champs serveur : un payload client ne doit jamais
             // pouvoir écraser _id, userId, workspaceId, les timestamps ou la version.
             const { _id, userId: _ignoredUserId, workspaceId: _ignoredWorkspaceId, createdAt, updatedAt, __v, ...safePayload } = payload || {};
+            // Compatibilité avec les anciens clients web et leurs files hors ligne.
+            if (entity === 'intel_note' && safePayload.kind === 'rappel') safePayload.kind = 'reminder';
+            if (entity === 'savings_goal' && !safePayload.status) delete safePayload.status;
+            if (entity === 'transaction' && safePayload.expenseKind === '') delete safePayload.expenseKind;
+            // Les mises à jour par opérateur ne valident pas les énumérations par défaut.
+            if (operation !== 'DELETE') {
+                const checks = {
+                    intel_note: ['kind','status'], transaction: ['moduleType','expenseKind'],
+                    savings_goal: ['status'], recurring_flow: ['frequency'],
+                };
+                for (const field of checks[entity] || []) {
+                    const value = safePayload[field];
+                    const options = Model.schema?.path?.(field)?.options?.enum;
+                    if (value !== undefined && options && !options.includes(value)) throw Error('Valeur invalide pour '+field);
+                }
+            }
             const dataWithUser = { ...safePayload, userId: scopeUserId, localId, deviceId };
             if (workspaceId != null) dataWithUser.workspaceId = workspaceId;
             const variants = idVariants(localId);
@@ -522,7 +552,8 @@ exports.push = asyncHandler(async (req, res) => {
                                 status: 'conflict_server_wins',
                                 serverData: {
                                     localId: existing.localId,
-                                    kind: existing.kind,
+                                    kind: existing.kind === 'rappel' ? 'reminder' : existing.kind,
+                                    clientUpdatedAt: existing.clientUpdatedAt,
                                     title: existing.title,
                                     content: existing.content ?? '',
                                     remindAt: existing.remindAt || null,
@@ -762,6 +793,7 @@ exports.pull = asyncHandler(async (req, res) => {
 
             for (const doc of docs) {
                 const data = { ...doc };
+                if (entity === 'intel_note' && data.kind === 'rappel') data.kind = 'reminder';
 
                 // localId fallback (stable, basé sur _id)
                 if (data.localId === undefined || data.localId === null) {

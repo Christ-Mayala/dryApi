@@ -265,7 +265,7 @@ exports.chat = asyncHandler(async (req, res) => {
             resetAt: quotaState.resetAt,
           };
     if (!usingPersonalKey && quotaState.workspaceId) quota.workspaceId = quotaState.workspaceId;
-    sendResponse(res, { ...json, _quota: quota }, 'OK');
+    sendResponse(res, { ...require('./conversation').validateProposal(messages,json), _quota: quota }, 'OK');
 });
 
 module.exports = { chat: exports.chat };

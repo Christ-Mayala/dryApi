@@ -8,6 +8,10 @@ const { withAudit } = require('../../../../../dry/middlewares/audit');
 // --- ROUTES DE SYNCHRONISATION (toutes protégées) ---
 
 // Push : Envoyer les modifications du client vers le serveur
+router.post('/push-atomic', protect, withAudit('TRIVIDA_INTEL_ATOMIC'), (req,res,next)=>{
+    req.intelAtomic=true;
+    next();
+}, push);
 router.post('/push', protect, withAudit('TRIVIDA_SYNC_PUSH'), push);
 
 // Pull : Récupérer les modifications du serveur

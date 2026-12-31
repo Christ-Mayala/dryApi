@@ -9,6 +9,8 @@ const SavingsGoalSchema = new mongoose.Schema({
     targetAmount: { type: Number, required: true },
     currentAmount: { type: Number, default: 0 },
     
+    // Les anciens documents sans statut laissent aux clients leur état existant.
+    status: { type: String, enum: ['active', 'suspended', 'completed', 'archived'] },
     targetDate: { type: Date },
     
     // Soft delete
