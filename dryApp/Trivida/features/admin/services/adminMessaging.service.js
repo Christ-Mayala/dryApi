@@ -4,11 +4,190 @@
  * Envoie des messages aux utilisateurs via :
  *   - Email (via Brevo API ou SMTP)
  *   - WhatsApp (via CallMeBot API gratuite)
+ *   - SMS MTN v3 (OAuth serveur)
  * 
  * Utilisé pour relancer les abonnés, envoyer des notifications, etc.
  */
 const axios = require('axios');
 const crypto = require('crypto');
+
+let mtnTokenCache = null;
+
+function getMtnSmsStatus(sms = {}, env = process.env) {
+    const credentialsConfigured = Boolean(String(env.MTN_SMS_TOKEN || '').trim());
+    const senderConfigured = Boolean(String(sms.senderId || env.MTN_SENDER_ID || '').trim());
+    const endpointConfigured = Boolean(String(env.MTN_SMS_URL || 'https://sms.mtncongo.net/api/sms/').trim());
+    return {
+        provider: 'mtn-tinda',
+        enabled: sms.enabled === true,
+        credentialsConfigured,
+        senderConfigured,
+        endpointConfigured,
+        senderId: String(sms.senderId || env.MTN_SENDER_ID || '').trim(),
+        ready: credentialsConfigured && senderConfigured && endpointConfigured,
+    };
+}
+
+function getMtnSmsV3Status(sms = {}, env = process.env) {
+    const credentialsConfigured = Boolean(
+        String(env.MTN_SMS_CLIENT_ID || '').trim() && String(env.MTN_SMS_CLIENT_SECRET || '').trim()
+    );
+    const senderAddress = String(sms.senderAddress || '').trim();
+    const serviceCode = String(sms.serviceCode || '').trim();
+    return {
+        provider: 'mtn-v3',
+        enabled: sms.enabled === true,
+        credentialsConfigured,
+        serviceCodeConfigured: Boolean(serviceCode),
+        senderMatchesServiceCode: !senderAddress || senderAddress === serviceCode,
+        ready: credentialsConfigured && Boolean(serviceCode) && (!senderAddress || senderAddress === serviceCode),
+    };
+}
+
+function normalizeMtnTindaPhone(value) {
+    if (typeof value !== 'string') return null;
+    let digits = value.trim().replace(/[\s().-]/g, '');
+    if (digits.startsWith('00242')) digits = digits.slice(2);
+    if (digits.startsWith('+')) digits = digits.slice(1);
+    if (/^0[0-9]{8}$/.test(digits)) digits = `242${digits}`;
+    return /^242[0-9]{9}$/.test(digits) ? digits : null;
+}
+
+async function sendMtnTindaSMS({ to, message, smsConfig = {} }) {
+    const token = String(process.env.MTN_SMS_TOKEN || '').trim();
+    const smsStatus = getMtnSmsStatus(smsConfig);
+    const sender = String(smsConfig.senderId || process.env.MTN_SENDER_ID || '').trim();
+    const endpoint = String(process.env.MTN_SMS_URL || 'https://sms.mtncongo.net/api/sms/').trim();
+    const recipient = normalizeMtnTindaPhone(to);
+    const text = String(message || '').trim();
+
+    if (!smsStatus.ready) return { success: false, channel: 'sms', error: 'Le fournisseur MTN Tinda n’est pas configuré côté serveur.' };
+    if (!recipient) return { success: false, channel: 'sms', error: 'Le numéro doit être un numéro valide du Congo (+242).' };
+    if (!text) return { success: false, channel: 'sms', error: 'Le contenu du SMS est obligatoire.' };
+
+    try {
+        const { data, status } = await axios.post(endpoint, {
+            msg: text,
+            sender,
+            receivers: recipient,
+        }, {
+            headers: {
+                Authorization: `Token ${token}`,
+                'Content-Type': 'application/json; charset=utf-8',
+                Accept: 'application/json',
+            },
+            timeout: 30000,
+        });
+
+        const providerStatus = String(data?.statut ?? data?.status ?? '');
+        const resultText = String(data?.resultat ?? '');
+        const accepted = (status === 200 || status === 201) && (
+            providerStatus === '200' || providerStatus === '201' || /^(envoy|sent|success|ok)\b/i.test(resultText.trim())
+        );
+        if (!accepted) {
+            return { success: false, channel: 'sms', error: 'MTN Tinda n’a pas confirmé l’acceptation du SMS.' };
+        }
+        return {
+            success: true,
+            channel: 'sms',
+            method: 'mtn-tinda',
+            providerReference: data?.id || null,
+            providerStatus: providerStatus || String(status),
+        };
+    } catch (error) {
+        const httpStatus = Number(error?.response?.status);
+        return {
+            success: false,
+            channel: 'sms',
+            error: httpStatus ? `MTN Tinda a refusé la requête (HTTP ${httpStatus}).` : 'MTN Tinda est inaccessible ou la réponse est incertaine; aucun nouvel essai automatique n’a été fait.',
+        };
+    }
+}
+
+function normalizeMtnMsisdn(value) {
+    const raw = String(value || '').trim();
+    const internationalPrefix = raw.startsWith('+') || raw.startsWith('00');
+    const digits = raw.replace(/[^0-9]/g, '').replace(/^00/, '');
+    if (!internationalPrefix && digits.length < 11) return null;
+    return /^[1-9][0-9]{7,14}$/.test(digits) ? digits : null;
+}
+
+async function getMtnAccessToken(env = process.env) {
+    const clientId = String(env.MTN_SMS_CLIENT_ID || '').trim();
+    const clientSecret = String(env.MTN_SMS_CLIENT_SECRET || '').trim();
+    if (!clientId || !clientSecret) throw new Error('Identifiants MTN SMS absents de la configuration serveur.');
+
+    const fingerprint = crypto.createHash('sha256').update(`${clientId}\0${clientSecret}`).digest('hex');
+    if (mtnTokenCache?.fingerprint === fingerprint && mtnTokenCache.expiresAt > Date.now() + 60000) {
+        return mtnTokenCache.value;
+    }
+
+    const body = new URLSearchParams({ client_id: clientId, client_secret: clientSecret });
+    const response = await axios.post(
+        'https://api.mtn.com/v1/oauth/access_token/accesstoken?grant_type=client_credentials',
+        body.toString(),
+        { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 10000 }
+    );
+    const token = response.data?.access_token;
+    const expiresIn = Number(response.data?.expires_in);
+    if (response.status !== 200 || typeof token !== 'string' || !token || !Number.isFinite(expiresIn) || expiresIn <= 0) {
+        throw new Error('MTN n’a pas fourni de jeton OAuth valide.');
+    }
+    mtnTokenCache = { fingerprint, value: token, expiresAt: Date.now() + expiresIn * 1000 };
+    return token;
+}
+
+async function sendMtnSMS({ to, message, smsConfig }) {
+    const status = getMtnSmsV3Status(smsConfig);
+    if (!status.ready) return { success: false, channel: 'sms', error: 'MTN SMS n’est pas entièrement configuré.' };
+    const recipient = normalizeMtnMsisdn(to);
+    if (!recipient) return { success: false, channel: 'sms', error: 'Le numéro de téléphone doit être au format international.' };
+    const bodyText = String(message || '').trim();
+    if (!bodyText || bodyText.length > 1600) {
+        return { success: false, channel: 'sms', error: 'Le SMS doit contenir entre 1 et 1 600 caractères.' };
+    }
+
+    try {
+        const token = await getMtnAccessToken();
+        const payload = {
+            receiverAddress: [recipient],
+            message: bodyText,
+            clientCorrelatorId: crypto.randomUUID(),
+            serviceCode: String(smsConfig.serviceCode).trim(),
+            requestDeliveryReceipt: false,
+        };
+        const senderAddress = String(smsConfig.senderAddress || '').trim();
+        if (senderAddress) payload.senderAddress = senderAddress;
+        const response = await axios.post('https://api.mtn.com/v3/sms/messages/sms/outbound', payload, {
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            timeout: 15000,
+        });
+        const providerCode = String(response.data?.statusCode || '');
+        if (response.status !== 200 || providerCode !== '0000') {
+            return {
+                success: false,
+                channel: 'sms',
+                error: providerCode && providerCode !== '0000'
+                    ? `MTN a refusé l’envoi (${providerCode}).`
+                    : `MTN a refusé l’envoi (HTTP ${response.status}).`,
+            };
+        }
+        return {
+            success: true,
+            channel: 'sms',
+            method: 'mtn',
+            requestId: response.data?.transactionId || null,
+            deliveryStatus: response.data?.data?.status || 'UNKNOWN',
+        };
+    } catch (error) {
+        const statusCode = Number(error?.response?.status);
+        return {
+            success: false,
+            channel: 'sms',
+            error: statusCode ? `MTN a refusé l’envoi (HTTP ${statusCode}).` : 'Le service MTN SMS est momentanément inaccessible.',
+        };
+    }
+}
 const emailService = require('../../../../../dry/services/auth/email.service');
 const config = require('../../../../../config/database');
 
@@ -197,6 +376,9 @@ async function sendSMS({ to, message, smsConfig }) {
         return { success: false, channel: 'sms', to, error: 'Numéro de téléphone manquant' };
     }
     
+    if (smsConfig?.provider === 'mtn-tinda') return sendMtnTindaSMS({ to, message, smsConfig });
+    if (smsConfig?.provider === 'mtn') return sendMtnSMS({ to, message, smsConfig });
+
     // ── Mode 1 : Gateway Android local (SIM physique) ──
     if (smsConfig?.gatewayUrl) {
         try {
@@ -267,9 +449,7 @@ async function sendSMS({ to, message, smsConfig }) {
         }
     }
     
-    // ── Mode 3 : Aucun gateway configuré ──
-    console.log(`[SMS] ⚠️ Pas de gateway configuré — envoi simulé à ${to}`);
-    return { success: true, channel: 'sms', to, simulated: true };
+    return { success: false, channel: 'sms', error: 'Aucun fournisseur SMS pris en charge n’est configuré.' };
 }
 
 // Templates propres (sans emoji, sans mots a risque spam). Source de verite
@@ -388,6 +568,9 @@ module.exports = {
     sendWhatsApp,
     testWhatsApp,
     sendSMS,
+    getMtnSmsStatus,
+    normalizeMtnTindaPhone,
+    normalizeMtnMsisdn,
     renderTemplate,
     sendBulkMessage,
     analyzeSpamRisk,

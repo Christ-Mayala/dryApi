@@ -269,8 +269,8 @@ async function nextFreeInvoiceNumber(req, Model, scopeUserId, baseNumber, exclud
 
 // ─── Push ─────────────────────────────────────────────────────────────────────
 // Clé unique de sync : { userId, localId, deviceId }.
-// deviceId est optionnel côté client aujourd'hui (mobile n'envoie pas encore
-// systématiquement), mais le serveur l'accepte et le stocke.
+// Les clients récents envoient un deviceId; il reste facultatif pour les
+// anciennes installations qui migrent encore leurs opérations en attente.
 
 exports.push = asyncHandler(async (req, res) => {
     const { operations } = req.body;
@@ -314,7 +314,7 @@ exports.push = asyncHandler(async (req, res) => {
                 );
             }
             if (access.register) {
-                await UserModel.updateOne(
+                const registration = await UserModel.updateOne(
                     {
                         _id: userId,
                         deviceIds: { $ne: deviceId },
@@ -327,8 +327,21 @@ exports.push = asyncHandler(async (req, res) => {
                     },
                     { $addToSet: { deviceIds: deviceId } }
                 );
+                // La garde atomique peut perdre une course contre un autre
+                // appareil. Sans vérifier le résultat, ce lot serait quand
+                // même écrit alors que le quota vient d'être atteint.
+                if (registration?.modifiedCount === 0) {
+                    return sendResponse(
+                        res,
+                        { reason: 'device_limit_reached', plan: access.plan, limit: access.limit },
+                        "Limite d'appareils atteinte pour ce plan",
+                        false,
+                        undefined,
+                        403
+                    );
+                }
                 if (!Array.isArray(req.user.deviceIds)) req.user.deviceIds = [];
-                req.user.deviceIds.push(deviceId);
+                if (!req.user.deviceIds.includes(deviceId)) req.user.deviceIds.push(deviceId);
             }
         }
     }

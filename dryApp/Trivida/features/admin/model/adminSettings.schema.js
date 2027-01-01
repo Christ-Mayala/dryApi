@@ -37,6 +37,13 @@ const AdminSettingsSchema = new mongoose.Schema({
         apiKey: { type: String, default: '' },
         phone: { type: String, default: '' },
     },
+
+    // Les identifiants OAuth MTN restent dans les variables d'environnement.
+    sms: {
+        enabled: { type: Boolean, default: false },
+        provider: { type: String, enum: ['mtn-tinda'], default: 'mtn-tinda' },
+        senderId: { type: String, default: '', trim: true, maxlength: 11 },
+    },
     
     // ── Templates de messages ───────────────────────────────────────────
     messageTemplates: {

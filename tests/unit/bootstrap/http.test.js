@@ -81,10 +81,10 @@ describe('buildCorsOriginHandler (production)', () => {
     expect(r.ok).toBe(true);
   });
 
-  it("accepte Origin 'null' (WebView Android, navigateur intégré d'app)", async () => {
+  it("refuse Origin 'null' (contexte opaque non vérifiable)", async () => {
     const r = await allow('null');
-    expect(r.err).toBeNull();
-    expect(r.ok).toBe(true);
+    expect(r.err).toBeInstanceOf(Error);
+    expect(r.ok).toBe(false);
   });
 });
 

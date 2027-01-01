@@ -53,8 +53,8 @@ const filterTestFiles = (files) => {
   return files.filter((file) => {
     if (suite === 'unit') return true;
     if (suite === 'integration') {
-      if (file.includes('/tests/unit/')) return false;
-      if (file.includes('/tests/e2e/')) return false;
+      if (file.startsWith('tests/unit/')) return false;
+      if (file.startsWith('tests/e2e/')) return false;
     }
     if (appFilter && !file.toLowerCase().includes(`/${appFilter.toLowerCase()}/`)) return false;
     if (featureFilter && !file.toLowerCase().endsWith(`/${featureFilter.toLowerCase()}.test.js`))
@@ -88,11 +88,46 @@ const runNodeTests = (files) => {
   });
 };
 
+const runJestTests = (files) => {
+  if (files.length === 0) return { status: 0, stdout: '', stderr: '' };
+
+  const jestCli = require.resolve('jest/bin/jest');
+  return spawnSync(process.execPath, [jestCli, '--runInBand', ...files], {
+    cwd: ROOT,
+    env: process.env,
+    encoding: 'utf8',
+    stdio: 'pipe',
+  });
+};
+
+const splitByTestFramework = (files) => {
+  const nodeTestFiles = [];
+  const jestFiles = [];
+
+  for (const file of files) {
+    const source = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    if (/require\(['"]node:test['"]\)|from\s+['"]node:test['"]/.test(source)) {
+      nodeTestFiles.push(file);
+    } else {
+      jestFiles.push(file);
+    }
+  }
+
+  return { nodeTestFiles, jestFiles };
+};
+
 const main = () => {
   const files = filterTestFiles(collectTestFiles(selectedDirectory));
   ensureLogDirectory();
 
-  const result = runNodeTests(files);
+  const { nodeTestFiles, jestFiles } = splitByTestFramework(files);
+  const nodeResult = runNodeTests(nodeTestFiles);
+  const jestResult = runJestTests(jestFiles);
+  const result = {
+    status: nodeResult.status || jestResult.status,
+    stdout: [nodeResult.stdout, jestResult.stdout].filter(Boolean).join('\n'),
+    stderr: [nodeResult.stderr, jestResult.stderr].filter(Boolean).join('\n'),
+  };
   fs.writeFileSync(
     path.join(LOG_DIR, 'test-results.log'),
     `${result.stdout || ''}\n${result.stderr || ''}`,
@@ -111,7 +146,9 @@ const main = () => {
     process.exit(result.status);
   }
 
-  console.log(`[tests] Suite "${suite}" executee avec ${files.length} fichier(s).`);
+  console.log(
+    `[tests] Suite "${suite}" executee : ${nodeTestFiles.length} fichier(s) node:test, ${jestFiles.length} fichier(s) Jest.`
+  );
 };
 
 main();

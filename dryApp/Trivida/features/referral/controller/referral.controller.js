@@ -31,7 +31,7 @@ const REWARD_REFERRER = config.REFERRAL.rewardReferrer;
 const ACTIVITY_THRESHOLD = config.REFERRAL.activityThreshold;
 
 // Plafond du bonus IA cumulé via parrainage (évite une accumulation illimitée).
-const MAX_REFERRAL_AI_BONUS = 5;
+const { MAX_REFERRAL_AI_BONUS } = require('../referral.constants');
 
 // ─── CODES D'ERREUR MÉTIER ────────────────────────────────────────────────
 const E = {

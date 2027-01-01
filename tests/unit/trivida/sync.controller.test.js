@@ -215,6 +215,29 @@ describe('Sync Controller (multi-appareils)', () => {
 
     // ─── Tests ────────────────────────────────────────────────────────────────
 
+    it('refuse le lot si l’enregistrement atomique perd la course du quota appareil', async () => {
+        req.user = { _id: USER_ID, premiumPlan: 'free', deviceIds: [] };
+        req.body.operations = [{
+            entity: 'transaction',
+            localId: '1',
+            operation: 'INSERT',
+            payload: { deviceId: 'DEVICE_B', amount: 1200 },
+        }];
+        mockUserModel.updateOne.mockResolvedValue({ modifiedCount: 0 });
+
+        await syncController.push(req, res, jest.fn());
+
+        expect(sendResponse).toHaveBeenCalledWith(
+            res,
+            { reason: 'device_limit_reached', plan: 'free', limit: 1 },
+            "Limite d'appareils atteinte pour ce plan",
+            false,
+            undefined,
+            403
+        );
+        expect(mockTransactionModel.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
     describe('push — INSERT', () => {
         it('1. INSERT idempotent → met à jour le doc existant même contenu', async () => {
             const existing = makeDoc({ localId: 1, amount: 1500 });

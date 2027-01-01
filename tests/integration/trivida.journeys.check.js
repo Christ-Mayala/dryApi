@@ -258,6 +258,64 @@ async function main() {
       assert.equal(docs[0].amount, 100000);
     });
 
+    await check('Compte gratuit, pagination, conversations et analytics Android', async () => {
+      const { user } = await registerUser('mobile');
+      const features = '../../dryApp/Trivida/features/';
+      const call = async (handler, body = {}, params = {}) => {
+        const res = buildRes();
+        await handler(buildReq({ user, body, params, headers: { 'x-platform': 'android', 'x-app-version': '2.0.3' } }), res);
+        return res.body.data;
+      };
+      const { requirePlan } = require(features + 'auth/middleware/entitlement.middleware');
+      const denied = buildRes();
+      requirePlan('business')(buildReq({ user }), denied, () => assert.fail('Accès Business'));
+      assert.equal(denied.statusCode, 403);
+      const ops = [1,2,3].map(localId => ({ entity:'transaction', localId, operation:'INSERT',
+        payload:{ type:'depense', category:'Transport', amount:500*localId, date:new Date(), description:'Taxi' } }));
+      assert.deepEqual((await push(user, ops)).body.data.errors, []);
+      const first = (await pull(user, { limit:'2' })).body.data;
+      assert.equal(first.meta.hasMore, true);
+      const last = (await pull(user, { limit:'2', cursor:first.meta.nextCursor })).body.data;
+      assert.equal(last.meta.hasMore, false);
+      assert.deepEqual([...first.changes,...last.changes].filter(c=>c.entity==='transaction').map(c=>c.data.amount).sort((a,b)=>a-b), [500,1000,1500]);
+      const chat = require(features + 'ai/controller/aiConversation.controller');
+      await call(chat.saveConversation, { id:'qa', title:'QA', messages:[{ id:'1', text:'Bonjour' }] });
+      assert.equal((await call(chat.listConversations)).conversations[0].messages[0].text, 'Bonjour');
+      await call(chat.deleteConversation, {}, { threadId:'qa' });
+      assert.equal((await call(chat.listConversations)).conversations.length, 0);
+      const analytics = require(features + 'analytics/controller/analytics.controller');
+      const result = await call(analytics.trackEvents, { events:[{ event:'app_open', timestamp:Date.now(), props:{ amount:123 } },{ event:'unknown_event' }] });
+      assert.equal(result.inserted, 1);
+      const event = await reqGetModel('TrividaAnalyticsEvent').findOne({ userId:user._id }).lean();
+      assert.equal(event.appVersion, '2.0.3');
+      assert.equal(event.props?.amount, undefined);
+    });
+
+    await check('Clé fraîche puis enregistrée et quota gratuit sur le même compte', async () => {
+      const { user } = await registerUser('personal');
+      const { chat } = require('../../dryApp/Trivida/features/ai/controller/ai.controller');
+      const { encryptSecret } = require('../../dryApp/Trivida/features/intel/utils/preferencesCrypto');
+      const previous = global.fetch;
+      const key = require('crypto').randomUUID();
+      let calls = 0;
+      try {
+        global.fetch = async (_, options) => {
+          if (options.headers.Authorization !== 'Bearer ' + key) throw Error('Clé inattendue');
+          calls++;
+          return new Response(JSON.stringify({choices:[{message:{content:'OK'}}]}));
+        };
+        for (const apiKey of [key, undefined]) {
+          if (!apiKey) await User().updateOne({_id:user._id}, {$set:{apiKeyEnc:encryptSecret(key)}});
+          const res = buildRes();
+          await chat(buildReq({user,body:{apiKey,messages:[{role:'user',content:'Bonjour'}]}}), res);
+          assert.equal(res.body.data._quota.scope, 'personal_key');
+          assert.equal(JSON.stringify(res.body).includes(key), false);
+        }
+        assert.equal(calls, 2);
+        assert.equal((await User().findById(user._id)).aiRequestsToday || 0, 0);
+      } finally { global.fetch = previous; }
+    });
+
     await check('quota IA : consommé puis refusé au-delà de la limite', async () => {
       const { user } = await registerUser('quota');
       const codes = [];

@@ -181,6 +181,13 @@ exports.updateMe = asyncHandler(async (req, res) => {
     if (body.name !== undefined) updates.name = String(body.name || '').trim();
     if (body.nom !== undefined) updates.nom = String(body.nom || '').trim();
     if (body.telephone !== undefined) updates.telephone = String(body.telephone || '').trim();
+    if (body.smsMarketingOptIn !== undefined) {
+        if (typeof body.smsMarketingOptIn !== 'boolean') {
+            throw httpError('Le consentement SMS doit être un booléen.', 422);
+        }
+        updates.smsMarketingOptIn = body.smsMarketingOptIn;
+        updates.smsMarketingOptInAt = body.smsMarketingOptIn ? new Date() : null;
+    }
     if (body.email !== undefined) updates.email = String(body.email || '').trim();
     // Le mot de passe ne se change PAS par une simple mise à jour de profil :
     // cela permettrait à un jeton d'accès volé de changer le mot de passe sans

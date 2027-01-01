@@ -48,7 +48,7 @@ const getDailyLimit = (plan) => {
 };
 
 // Plafond du bonus de parrainage.
-const MAX_REFERRAL_AI_BONUS = 5;
+const { MAX_REFERRAL_AI_BONUS } = require('../../../dryApp/Trivida/features/referral/referral.constants');
 
 /**
  * GET /ai-quota

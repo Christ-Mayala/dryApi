@@ -78,6 +78,9 @@ const UserSchema = new mongoose.Schema({
     facebookId: { type: String, unique: true, sparse: true, select: false },
 
     telephone: { type: String, trim: true },
+    // Consentement explicite aux SMS d’information et de nouveautés Trivida.
+    smsMarketingOptIn: { type: Boolean, default: false },
+    smsMarketingOptInAt: { type: Date, default: null },
 
     avatar: { type: String },
     avatarUrl: { type: String, default: null },

@@ -1456,13 +1456,16 @@ exports.getSettings = asyncHandler(async (req, res) => {
         settings = await AdminSettings.create({});
     }
     
-    sendResponse(res, settings, 'Paramètres récupérés');
+    const value = settings.toObject ? settings.toObject() : { ...settings };
+    value.sms = { ...(value.sms || {}), provider: 'mtn-tinda', senderId: value.sms?.senderId || '' };
+    value.smsStatus = require('../services/adminMessaging.service').getMtnSmsStatus(value.sms || {});
+    sendResponse(res, value, 'Paramètres récupérés');
 });
 
 /**
  * PATCH /admin/settings
  * Modifier les paramètres admin
- * Body: { planPrices?, aiQuotaPerDay?, alerts?, whatsapp?, messageTemplates? }
+ * Body: { planPrices?, aiQuotaPerDay?, alerts?, whatsapp?, sms?, messageTemplates? }
  */
 exports.updateSettings = asyncHandler(async (req, res) => {
     const AdminSettings = req.getModel('TrividaAdminSettings', AdminSettingsSchema);
@@ -1472,7 +1475,7 @@ exports.updateSettings = asyncHandler(async (req, res) => {
         settings = new AdminSettings({});
     }
     
-    const { planPrices, aiQuotaPerDay, alerts, whatsapp, messageTemplates } = req.body;
+    const { planPrices, aiQuotaPerDay, alerts, whatsapp, sms, messageTemplates } = req.body;
     
     if (planPrices) {
         if (planPrices.basic !== undefined) settings.planPrices.basic = planPrices.basic;
@@ -1489,6 +1492,29 @@ exports.updateSettings = asyncHandler(async (req, res) => {
         if (whatsapp.apiKey !== undefined) settings.whatsapp.apiKey = whatsapp.apiKey;
         if (whatsapp.phone !== undefined) settings.whatsapp.phone = whatsapp.phone;
     }
+    if (sms) {
+        if (sms.provider !== undefined && sms.provider !== 'mtn-tinda') {
+            throw httpError('Le seul fournisseur SMS configuré est MTN Tinda Congo.', 422);
+        }
+        if (sms.senderId !== undefined) {
+            const senderId = String(sms.senderId || '').trim();
+            if (senderId.length > 11) throw httpError('Le Sender ID MTN doit faire au maximum 11 caractères.', 422);
+            settings.sms.senderId = senderId;
+        }
+        if (sms.enabled !== undefined) {
+            if (typeof sms.enabled !== 'boolean') throw httpError('Le statut SMS doit être booléen.', 422);
+            const nextSms = {
+                ...(settings.sms?.toObject ? settings.sms.toObject() : settings.sms || {}),
+                enabled: sms.enabled,
+                provider: 'mtn-tinda',
+            };
+            if (sms.enabled && !require('../services/adminMessaging.service').getMtnSmsStatus(nextSms).ready) {
+                throw httpError('Configure d’abord les identifiants serveur, l’expéditeur et le code de service MTN.', 503);
+            }
+            settings.sms.enabled = sms.enabled;
+        }
+        settings.sms.provider = 'mtn-tinda';
+    }
     if (messageTemplates) {
         Object.assign(settings.messageTemplates, messageTemplates);
     }
@@ -1499,11 +1525,14 @@ exports.updateSettings = asyncHandler(async (req, res) => {
         extra: { updatedFields: Object.keys(req.body) },
     });
     
-    sendResponse(res, settings, 'Paramètres mis à jour');
+    const value = settings.toObject ? settings.toObject() : { ...settings };
+    value.sms = { ...(value.sms || {}), provider: 'mtn-tinda', senderId: value.sms?.senderId || '' };
+    value.smsStatus = require('../services/adminMessaging.service').getMtnSmsStatus(value.sms || {});
+    sendResponse(res, value, 'Paramètres mis à jour');
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// MESSAGERIE (EMAIL + WHATSAPP)
+// MESSAGERIE (EMAIL + WHATSAPP + SMS MTN TINDA)
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /**
@@ -1531,6 +1560,14 @@ exports.sendMessage = asyncHandler(async (req, res) => {
     // Charger les paramètres pour WhatsApp config et templates
     let settings = await AdminSettings.findOne();
     if (!settings) settings = await AdminSettings.create({});
+
+    const requestsSms = channel === 'sms' || channel === 'email_sms';
+    if (requestsSms) {
+        const messaging = require('../services/adminMessaging.service');
+        if (settings.sms?.enabled !== true || !messaging.getMtnSmsStatus(settings.sms).ready) {
+            throw httpError('Envoi annulé : le fournisseur MTN SMS n’est pas configuré et activé.', 503);
+        }
+    }
 
     // Templates propres : on ne garde que les nouveaux (les anciens sont supprimés).
     const cleanTemplates = getMessageTemplates();
@@ -1607,7 +1644,7 @@ exports.sendMessage = asyncHandler(async (req, res) => {
             throw httpError('target invalide. Valeurs: all, free, basic, premium, expiring, inactive, no_activity, outdated, custom', 400);
     }
     
-    let users = await User.find(filter).select('name email telephone premiumPlan premiumUntil appVersion emailOptOut').lean();
+    let users = await User.find(filter).select('name email telephone premiumPlan premiumUntil appVersion emailOptOut smsMarketingOptIn').lean();
 
     const sendsEmail = channel === 'email' || channel === 'both' || channel === 'email_sms';
     const manifest = readAppManifestFile();
@@ -1643,9 +1680,12 @@ exports.sendMessage = asyncHandler(async (req, res) => {
     // Envoyer en lot (variables rendues individuellement)
     const results = [];
     const whatsappErrors = [];
+    const smsErrors = [];
     // Cadence d'envoi : un rafale trop rapide déclenche les filtres anti-spam
     // du fournisseur (Brevo) et des boîtes de réception.
-    const SEND_DELAY_MS = Number(process.env.MESSAGING_SEND_DELAY_MS) || 400;
+    const SEND_DELAY_MS = requestsSms
+        ? (Number(process.env.MTN_BATCH_DELAY_MS) || 1000)
+        : (Number(process.env.MESSAGING_SEND_DELAY_MS) || 400);
     for (const user of users) {
         const vars = {
             name: user.name || '',
@@ -1669,7 +1709,7 @@ exports.sendMessage = asyncHandler(async (req, res) => {
         
         // Envoyer email avec template pro Trivida
         let emailResult = null;
-        if ((channel === 'email' || channel === 'both') && user.email) {
+        if ((channel === 'email' || channel === 'both' || channel === 'email_sms') && user.email) {
             const { sendEmail } = require('../services/adminMessaging.service');
             const emailService = require('../../../../../dry/services/auth/email.service');
             const rawTemplate = emailService.loadTemplate('trivida-admin-message.html');
@@ -1720,17 +1760,14 @@ exports.sendMessage = asyncHandler(async (req, res) => {
         
         // Envoyer SMS
         let smsResult = null;
-        if ((channel === 'sms' || channel === 'email_sms') && settings.sms?.enabled && user.telephone) {
+        if (requestsSms && user.smsMarketingOptIn === true && user.telephone) {
             const { sendSMS } = require('../services/adminMessaging.service');
             smsResult = await sendSMS({
                 to: user.telephone,
                 message: userMessage,
                 smsConfig: {
-                    provider: settings.sms.provider,
-                    apiKey: settings.sms.apiKey,
-                    senderNumber: settings.sms.senderNumber,
-                    username: settings.sms.username,
-                    accountSid: settings.sms.accountSid,
+                    provider: 'mtn-tinda',
+                    senderId: settings.sms.senderId,
                 },
             });
         }
@@ -1749,6 +1786,10 @@ exports.sendMessage = asyncHandler(async (req, res) => {
         }
         if (smsResult) {
             result.sms = { sent: smsResult.success ? 1 : 0, failed: smsResult.success ? 0 : 1 };
+            if (!smsResult.success) {
+                const digits = String(user.telephone || '').replace(/\D/g, '');
+                smsErrors.push({ phone: digits ? `••••${digits.slice(-4)}` : '', error: smsResult.error });
+            }
         }
         
         results.push({
@@ -1770,6 +1811,9 @@ exports.sendMessage = asyncHandler(async (req, res) => {
         whatsappErrors,
         smsSent: results.reduce((s, r) => s + (r.sms?.sent || 0), 0),
         smsFailed: results.reduce((s, r) => s + (r.sms?.failed || 0), 0),
+        smsErrors,
+        smsSkippedNoPhone: requestsSms ? users.filter((user) => !user.telephone).length : 0,
+        smsSkippedNoConsent: requestsSms ? users.filter((user) => Boolean(user.telephone) && user.smsMarketingOptIn !== true).length : 0,
         skippedOptOut,
         warnings: analyzeSpamRisk(finalSubject, finalMessage),
     };
