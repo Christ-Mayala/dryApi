@@ -226,6 +226,10 @@ const registerApplicationRoutes = async (app) => {
   const trividaAdminRoutes = require('../../dryApp/Trivida/features/admin/route/admin.routes');
   app.use('/api/v1/trivida/admin', trividaAdminRoutes);
 
+  // API utilisée uniquement par l’application Android passerelle, qui initie les connexions HTTPS.
+  const trividaSmsGatewayRoutes = require('../../dryApp/Trivida/features/admin/route/smsGateway.routes');
+  app.use('/api/v1/trivida/sms-gateway', injectTrivida, trividaSmsGatewayRoutes);
+
   // Routes Parrainage Trivida
   const trividaReferralRoutes = require('../../dryApp/Trivida/features/referral/route/referral.routes');
   app.use('/api/v1/trivida/referral', injectTrivida, trividaReferralRoutes);

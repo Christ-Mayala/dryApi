@@ -44,6 +44,14 @@ function getMtnSmsV3Status(sms = {}, env = process.env) {
     };
 }
 
+function getSimGatewayStatus(env = process.env) {
+    return {
+        provider: 'sim-gateway',
+        configured: Boolean(String(env.SMS_GATEWAY_TOKEN || '').trim()),
+        enabled: Boolean(String(env.SMS_GATEWAY_TOKEN || '').trim()),
+    };
+}
+
 function normalizeMtnTindaPhone(value) {
     if (typeof value !== 'string') return null;
     let digits = value.trim().replace(/[\s().-]/g, '');
@@ -569,6 +577,7 @@ module.exports = {
     testWhatsApp,
     sendSMS,
     getMtnSmsStatus,
+    getSimGatewayStatus,
     normalizeMtnTindaPhone,
     normalizeMtnMsisdn,
     renderTemplate,

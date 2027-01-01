@@ -38,6 +38,8 @@ const {
     getSettings,
     updateSettings,
     sendMessage,
+    getSmsMessages,
+    retrySmsMessage,
     testWhatsApp,
     getWhatsAppLinks,
     getMessageTemplates,
@@ -115,6 +117,8 @@ router.get('/export/metrics', protect, requireSuperAdmin(), withAudit('ADMIN_EXP
 
 // Messagerie
 router.post('/messaging/send', protect, requireSuperAdmin(), withAudit('ADMIN_SEND_MESSAGE'), sendMessage);
+router.get('/messaging/sms', protect, requireSuperAdmin(), withAudit('ADMIN_GET_SMS_MESSAGES'), getSmsMessages);
+router.post('/messaging/sms/:id/retry', protect, requireSuperAdmin(true), withAudit('ADMIN_RETRY_SMS_MESSAGE'), retrySmsMessage);
 router.post('/messaging/test-whatsapp', protect, requireSuperAdmin(), withAudit('ADMIN_TEST_WHATSAPP'), testWhatsApp);
 router.get('/messaging/whatsapp-links', protect, requireSuperAdmin(), withAudit('ADMIN_GET_WHATSAPP_LINKS'), getWhatsAppLinks);
 router.get('/messaging/templates', protect, requireSuperAdmin(), withAudit('ADMIN_GET_TEMPLATES'), getMessageTemplates);

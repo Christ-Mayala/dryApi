@@ -19,6 +19,7 @@
  *   GET  /admin/logs              → Journal d'audit admin
  */
 const asyncHandler = require('express-async-handler');
+const crypto = require('crypto');
 const sendResponse = require('../../../../../dry/utils/http/response');
 const { httpError } = require('../../../../../dry/utils/http/httpError');
 const { verifyToken } = require('../../../../../dry/utils/auth/jwt.util');
@@ -1458,7 +1459,13 @@ exports.getSettings = asyncHandler(async (req, res) => {
     
     const value = settings.toObject ? settings.toObject() : { ...settings };
     value.sms = { ...(value.sms || {}), provider: 'mtn-tinda', senderId: value.sms?.senderId || '' };
-    value.smsStatus = require('../services/adminMessaging.service').getMtnSmsStatus(value.sms || {});
+    const messaging = require('../services/adminMessaging.service');
+    const mtnTinda = messaging.getMtnSmsStatus(value.sms || {});
+    value.smsStatus = {
+        ...mtnTinda,
+        mtnTinda,
+        simGateway: messaging.getSimGatewayStatus(),
+    };
     sendResponse(res, value, 'Paramètres récupérés');
 });
 
@@ -1508,8 +1515,9 @@ exports.updateSettings = asyncHandler(async (req, res) => {
                 enabled: sms.enabled,
                 provider: 'mtn-tinda',
             };
-            if (sms.enabled && !require('../services/adminMessaging.service').getMtnSmsStatus(nextSms).ready) {
-                throw httpError('Configure d’abord les identifiants serveur, l’expéditeur et le code de service MTN.', 503);
+            const messaging = require('../services/adminMessaging.service');
+            if (sms.enabled && !messaging.getMtnSmsStatus(nextSms).ready && !messaging.getSimGatewayStatus().configured) {
+                throw httpError('Configure MTN Tinda ou SMS_GATEWAY_TOKEN avant d’activer les SMS.', 503);
             }
             settings.sms.enabled = sms.enabled;
         }
@@ -1527,7 +1535,13 @@ exports.updateSettings = asyncHandler(async (req, res) => {
     
     const value = settings.toObject ? settings.toObject() : { ...settings };
     value.sms = { ...(value.sms || {}), provider: 'mtn-tinda', senderId: value.sms?.senderId || '' };
-    value.smsStatus = require('../services/adminMessaging.service').getMtnSmsStatus(value.sms || {});
+    const messaging = require('../services/adminMessaging.service');
+    const mtnTinda = messaging.getMtnSmsStatus(value.sms || {});
+    value.smsStatus = {
+        ...mtnTinda,
+        mtnTinda,
+        simGateway: messaging.getSimGatewayStatus(),
+    };
     sendResponse(res, value, 'Paramètres mis à jour');
 });
 
@@ -1552,6 +1566,8 @@ exports.sendMessage = asyncHandler(async (req, res) => {
     const AdminSettings = req.getModel('TrividaAdminSettings', AdminSettingsSchema);
     
     const { target, userIds, channel, subject, message, templateKey } = req.body;
+    const smsProvider = req.body?.smsProvider || 'mtn-tinda';
+    const campaignId = crypto.randomUUID();
     
     if (!target || !channel || !message) {
         throw httpError('Champs requis : target, channel, message', 400);
@@ -1564,9 +1580,10 @@ exports.sendMessage = asyncHandler(async (req, res) => {
     const requestsSms = channel === 'sms' || channel === 'email_sms';
     if (requestsSms) {
         const messaging = require('../services/adminMessaging.service');
-        if (settings.sms?.enabled !== true || !messaging.getMtnSmsStatus(settings.sms).ready) {
-            throw httpError('Envoi annulé : le fournisseur MTN SMS n’est pas configuré et activé.', 503);
-        }
+        if (!['mtn-tinda', 'sim-gateway'].includes(smsProvider)) throw httpError('Fournisseur SMS invalide.', 422);
+        if (settings.sms?.enabled !== true) throw httpError('Le canal SMS est désactivé dans les paramètres admin.', 503);
+        if (smsProvider === 'mtn-tinda' && !messaging.getMtnSmsStatus(settings.sms).ready) throw httpError('MTN Tinda n’est pas configuré et activé.', 503);
+        if (smsProvider === 'sim-gateway' && !messaging.getSimGatewayStatus().configured) throw httpError('La passerelle SIM n’est pas configurée côté serveur (SMS_GATEWAY_TOKEN).', 503);
     }
 
     // Templates propres : on ne garde que les nouveaux (les anciens sont supprimés).
@@ -1761,15 +1778,30 @@ exports.sendMessage = asyncHandler(async (req, res) => {
         // Envoyer SMS
         let smsResult = null;
         if (requestsSms && user.smsMarketingOptIn === true && user.telephone) {
-            const { sendSMS } = require('../services/adminMessaging.service');
-            smsResult = await sendSMS({
-                to: user.telephone,
-                message: userMessage,
-                smsConfig: {
-                    provider: 'mtn-tinda',
-                    senderId: settings.sms.senderId,
-                },
-            });
+            if (smsProvider === 'sim-gateway') {
+                const SmsGatewayMessage = req.getModel('TrividaSmsGatewayMessage', require('../model/smsGatewayMessage.schema'));
+                const queued = await SmsGatewayMessage.create({
+                    direction: 'outbound', provider: 'sim-gateway', campaignId,
+                    userId: user._id, phone: user.telephone, message: userMessage, status: 'queued',
+                });
+                smsResult = { success: true, queued: true, channel: 'sms', method: 'sim-gateway', id: String(queued._id) };
+            } else {
+                const { sendSMS } = require('../services/adminMessaging.service');
+                smsResult = await sendSMS({
+                    to: user.telephone,
+                    message: userMessage,
+                    smsConfig: { provider: smsProvider, senderId: settings.sms.senderId },
+                });
+                const SmsGatewayMessage = req.getModel('TrividaSmsGatewayMessage', require('../model/smsGatewayMessage.schema'));
+                await SmsGatewayMessage.create({
+                    direction: 'outbound', provider: smsProvider, campaignId,
+                    userId: user._id, phone: user.telephone, message: userMessage,
+                    status: smsResult.success ? 'sent' : (/incertain|inaccessible/i.test(smsResult.error || '') ? 'unknown' : 'failed'),
+                    providerMessageId: smsResult.providerReference || null,
+                    errorMessage: smsResult.success ? null : String(smsResult.error || 'Échec fournisseur').slice(0, 300),
+                    sentAt: smsResult.success ? new Date() : null,
+                });
+            }
         }
         
         // Seuls les canaux RÉELLEMENT tentés sont comptés : un canal non
@@ -1785,7 +1817,11 @@ exports.sendMessage = asyncHandler(async (req, res) => {
             }
         }
         if (smsResult) {
-            result.sms = { sent: smsResult.success ? 1 : 0, failed: smsResult.success ? 0 : 1 };
+            result.sms = {
+                sent: smsResult.success && !smsResult.queued ? 1 : 0,
+                queued: smsResult.queued ? 1 : 0,
+                failed: smsResult.success ? 0 : 1,
+            };
             if (!smsResult.success) {
                 const digits = String(user.telephone || '').replace(/\D/g, '');
                 smsErrors.push({ phone: digits ? `••••${digits.slice(-4)}` : '', error: smsResult.error });
@@ -1810,6 +1846,7 @@ exports.sendMessage = asyncHandler(async (req, res) => {
         whatsappFailed: results.reduce((s, r) => s + (r.whatsapp?.failed || 0), 0),
         whatsappErrors,
         smsSent: results.reduce((s, r) => s + (r.sms?.sent || 0), 0),
+        smsQueued: results.reduce((s, r) => s + (r.sms?.queued || 0), 0),
         smsFailed: results.reduce((s, r) => s + (r.sms?.failed || 0), 0),
         smsErrors,
         smsSkippedNoPhone: requestsSms ? users.filter((user) => !user.telephone).length : 0,
@@ -1823,6 +1860,28 @@ exports.sendMessage = asyncHandler(async (req, res) => {
     });
     
     sendResponse(res, summary, `${users.length} message(s) envoyé(s) via ${channel}`);
+});
+
+exports.getSmsMessages = asyncHandler(async (req, res) => {
+    const Model = req.getModel('TrividaSmsGatewayMessage', require('../model/smsGatewayMessage.schema'));
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
+    const filter = {};
+    if (['outbound', 'inbound'].includes(req.query.direction)) filter.direction = req.query.direction;
+    if (['queued', 'leased', 'sending', 'sent', 'delivered', 'failed', 'unknown', 'received'].includes(req.query.status)) filter.status = req.query.status;
+    if (['mtn-tinda', 'sim-gateway'].includes(req.query.provider)) filter.provider = req.query.provider;
+    const messages = await Model.find(filter).sort({ createdAt: -1 }).limit(limit).lean();
+    sendResponse(res, messages, 'Historique SMS récupéré');
+});
+
+exports.retrySmsMessage = asyncHandler(async (req, res) => {
+    const Model = req.getModel('TrividaSmsGatewayMessage', require('../model/smsGatewayMessage.schema'));
+    const message = await Model.findOneAndUpdate(
+        { _id: req.params.id, direction: 'outbound', provider: 'sim-gateway', status: 'failed' },
+        { $set: { status: 'queued', attempts: 0, nextAttemptAt: new Date(), leaseToken: null, leaseExpiresAt: null, errorCode: null, errorMessage: null } },
+        { returnDocument: 'after' }
+    );
+    if (!message) throw httpError('Seul un SMS passerelle en échec confirmé peut être relancé. Les résultats incertains ne sont pas relançables automatiquement.', 409);
+    sendResponse(res, { id: String(message._id), status: message.status }, 'SMS remis dans la file de la passerelle');
 });
 
 /**
