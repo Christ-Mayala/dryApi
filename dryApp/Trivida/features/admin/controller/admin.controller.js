@@ -1464,7 +1464,7 @@ exports.getSettings = asyncHandler(async (req, res) => {
     value.smsStatus = {
         ...mtnTinda,
         mtnTinda,
-        simGateway: messaging.getSimGatewayStatus(),
+        simGateway: (await relayStatus(req)),
     };
     sendResponse(res, value, 'Paramètres récupérés');
 });
@@ -1516,8 +1516,8 @@ exports.updateSettings = asyncHandler(async (req, res) => {
                 provider: 'mtn-tinda',
             };
             const messaging = require('../services/adminMessaging.service');
-            if (sms.enabled && !messaging.getMtnSmsStatus(nextSms).ready && !messaging.getSimGatewayStatus().configured) {
-                throw httpError('Configure MTN Tinda ou SMS_GATEWAY_TOKEN avant d’activer les SMS.', 503);
+            if (sms.enabled && !messaging.getMtnSmsStatus(nextSms).ready && !(await relayStatus(req)).configured) {
+                throw httpError('Configure MTN Tinda ou associe un téléphone avant d’activer les SMS.', 503);
             }
             settings.sms.enabled = sms.enabled;
         }
@@ -1540,7 +1540,7 @@ exports.updateSettings = asyncHandler(async (req, res) => {
     value.smsStatus = {
         ...mtnTinda,
         mtnTinda,
-        simGateway: messaging.getSimGatewayStatus(),
+        simGateway: (await relayStatus(req)),
     };
     sendResponse(res, value, 'Paramètres mis à jour');
 });
@@ -1583,7 +1583,7 @@ exports.sendMessage = asyncHandler(async (req, res) => {
         if (!['mtn-tinda', 'sim-gateway'].includes(smsProvider)) throw httpError('Fournisseur SMS invalide.', 422);
         if (settings.sms?.enabled !== true) throw httpError('Le canal SMS est désactivé dans les paramètres admin.', 503);
         if (smsProvider === 'mtn-tinda' && !messaging.getMtnSmsStatus(settings.sms).ready) throw httpError('MTN Tinda n’est pas configuré et activé.', 503);
-        if (smsProvider === 'sim-gateway' && !messaging.getSimGatewayStatus().configured) throw httpError('La passerelle SIM n’est pas configurée côté serveur (SMS_GATEWAY_TOKEN).', 503);
+        if (smsProvider === 'sim-gateway' && !(await relayStatus(req)).configured) throw httpError('La passerelle SIM n’est pas configurée côté serveur.', 503);
     }
 
     // Templates propres : on ne garde que les nouveaux (les anciens sont supprimés).
@@ -1779,7 +1779,7 @@ exports.sendMessage = asyncHandler(async (req, res) => {
         let smsResult = null;
         if (requestsSms && user.smsMarketingOptIn === true && user.telephone) {
             if (smsProvider === 'sim-gateway') {
-                const SmsGatewayMessage = req.getModel('TrividaSmsGatewayMessage', require('../model/smsGatewayMessage.schema'));
+                const SmsGatewayMessage = require('../../../../../dry/core/relay/service').messages(req.appName);
                 const queued = await SmsGatewayMessage.create({
                     direction: 'outbound', provider: 'sim-gateway', campaignId,
                     userId: user._id, phone: user.telephone, message: userMessage, status: 'queued',
@@ -1792,7 +1792,7 @@ exports.sendMessage = asyncHandler(async (req, res) => {
                     message: userMessage,
                     smsConfig: { provider: smsProvider, senderId: settings.sms.senderId },
                 });
-                const SmsGatewayMessage = req.getModel('TrividaSmsGatewayMessage', require('../model/smsGatewayMessage.schema'));
+                const SmsGatewayMessage = require('../../../../../dry/core/relay/service').messages(req.appName);
                 await SmsGatewayMessage.create({
                     direction: 'outbound', provider: smsProvider, campaignId,
                     userId: user._id, phone: user.telephone, message: userMessage,
@@ -1863,7 +1863,7 @@ exports.sendMessage = asyncHandler(async (req, res) => {
 });
 
 exports.getSmsMessages = asyncHandler(async (req, res) => {
-    const Model = req.getModel('TrividaSmsGatewayMessage', require('../model/smsGatewayMessage.schema'));
+    const Model = require('../../../../../dry/core/relay/service').messages(req.appName);
     const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
     const filter = {};
     if (['outbound', 'inbound'].includes(req.query.direction)) filter.direction = req.query.direction;
@@ -1874,7 +1874,7 @@ exports.getSmsMessages = asyncHandler(async (req, res) => {
 });
 
 exports.retrySmsMessage = asyncHandler(async (req, res) => {
-    const Model = req.getModel('TrividaSmsGatewayMessage', require('../model/smsGatewayMessage.schema'));
+    const Model = require('../../../../../dry/core/relay/service').messages(req.appName);
     const message = await Model.findOneAndUpdate(
         { _id: req.params.id, direction: 'outbound', provider: 'sim-gateway', status: 'failed' },
         { $set: { status: 'queued', attempts: 0, nextAttemptAt: new Date(), leaseToken: null, leaseExpiresAt: null, errorCode: null, errorMessage: null } },
@@ -2982,3 +2982,10 @@ exports.getIntelPredictions = asyncHandler(async (req, res) => {
         },
     }, 'Predictive Engine récupéré');
 });
+
+async function relayStatus(req) {
+    const {access}=require('../../../../../dry/core/relay/pairing');
+    const connected=Boolean(await req.getModel('RelayDevice',access).exists({}));
+    const configured=connected || require('../services/adminMessaging.service').getSimGatewayStatus().configured;
+    return {configured,enabled:configured};
+}

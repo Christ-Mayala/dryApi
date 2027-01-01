@@ -47,8 +47,8 @@ function getMtnSmsV3Status(sms = {}, env = process.env) {
 function getSimGatewayStatus(env = process.env) {
     return {
         provider: 'sim-gateway',
-        configured: Boolean(String(env.SMS_GATEWAY_TOKEN || '').trim()),
-        enabled: Boolean(String(env.SMS_GATEWAY_TOKEN || '').trim()),
+        configured: Boolean(String(env.SMS_GATEWAY_TOKEN_TRIVIDA || '').trim()),
+        enabled: Boolean(String(env.SMS_GATEWAY_TOKEN_TRIVIDA || '').trim()),
     };
 }
 
